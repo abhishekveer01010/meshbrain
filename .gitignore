@@ -1,0 +1,24 @@
+# MeshBrain local runtime data
+/runs/
+/data/
+/secrets/
+__pycache__/
+*.py[cod]
+*.bak
+*.backup
+*_backup*
+*_pre_*
+*.old
+*.new
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Local configurations containing cluster credentials
+meshbrain_config.json
+meshbrain_config_before_ocr.json
+to_send_on_phone/meshbrain_config.json
+
+*.pre_*

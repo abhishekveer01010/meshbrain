@@ -1,0 +1,48 @@
+
+{
+  "workflow_version": "1.0",
+  "workflow_name": "image_to_summary",
+  "description": "Extract text from an image and summarize it using heterogeneous edge workers.",
+  "inputs": {
+    "image": {
+      "type": "file",
+      "required": true
+    }
+  },
+  "tasks": [
+    {
+      "id": "extract_text",
+      "type": "ocr",
+      "depends_on": [],
+      "input": {
+        "image": {
+          "$ref": "workflow.inputs.image"
+        }
+      },
+      "parameters": {
+        "language": "eng",
+        "page_segmentation_mode": 6
+      }
+    },
+    {
+      "id": "summarize_text",
+      "type": "summarize",
+      "depends_on": [
+        "extract_text"
+      ],
+      "input": {
+        "text": {
+          "$ref": "tasks.extract_text.output.text"
+        }
+      },
+      "parameters": {
+        "max_bullets": 3
+      }
+    }
+  ],
+  "output": {
+    "summary": {
+      "$ref": "tasks.summarize_text.output.summary"
+    }
+  }
+}
