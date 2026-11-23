@@ -15,6 +15,15 @@ import requests
 
 from meshbrain_discovery import resolve_coordinator_url
 from meshbrain_config import load_config
+from meshbrain_scheduler_integration import (
+    M4_SCHEDULERS,
+    history_sample_from_task_record,
+    load_placement_document,
+    load_policy_document,
+    load_scheduler_history,
+    measure_http_payload_bytes,
+    select_m4_worker,
+)
 from meshbrain_dag import (
     load_workflow,
     get_ready_tasks,
@@ -139,8 +148,13 @@ def discover_workers(task_type):
     return eligible_workers
 
 
-def load_scheduler_state():
-    state_path = project_directory() / "runs" / "scheduler_state.json"
+def load_scheduler_state(state_path=None):
+    if state_path is None:
+        state_path = project_directory() / "runs" / "scheduler_state.json"
+    else:
+        state_path = Path(state_path)
+        if not state_path.is_absolute():
+            state_path = project_directory() / state_path
 
     if not state_path.is_file():
         return {}, state_path
@@ -292,8 +306,14 @@ def load_latency_profile(eligible_workers, task_type, workload_sha256):
     }
 
 
-def select_worker(eligible_workers, task_type, policy, workload_sha256=None):
-    state, state_path = load_scheduler_state()
+def select_worker(
+    eligible_workers,
+    task_type,
+    policy,
+    workload_sha256=None,
+    scheduler_state_path=None
+):
+    state, state_path = load_scheduler_state(scheduler_state_path)
     last_node_id = state.get(task_type)
     worker_ids = [worker["node_id"] for worker in eligible_workers]
 
@@ -388,7 +408,38 @@ def select_worker(eligible_workers, task_type, policy, workload_sha256=None):
     return selected_worker, decision
 
 
-def discover_worker(task_type, policy, resolved_input=None):
+def discover_worker(
+    task_type,
+    policy,
+    resolved_input=None,
+    task=None,
+    scheduler_context=None,
+    scheduler_state_path=None
+):
+    if policy in M4_SCHEDULERS:
+        if not isinstance(scheduler_context, dict):
+            raise RuntimeError("M4 scheduler context was not initialized.")
+        if not isinstance(task, dict):
+            raise RuntimeError("M4 scheduling requires the complete workflow task definition.")
+        registry_snapshot = get_registry_nodes()
+        selected, decision = select_m4_worker(
+            registry_snapshot=registry_snapshot,
+            history=scheduler_context["history"],
+            task=task,
+            policy=scheduler_context["policy"],
+            now_epoch=time.time(),
+            mode=policy,
+            placement=scheduler_context.get("placement"),
+            policy_path=scheduler_context.get("policy_path"),
+            policy_sha256=scheduler_context.get("policy_sha256"),
+            placement_path=scheduler_context.get("placement_path"),
+            placement_sha256=scheduler_context.get("placement_sha256"),
+        )
+        print("\n[SCHEDULER] M4 mode:", policy)
+        print("[SCHEDULER] Selected worker:", selected["node_id"])
+        print("[SCHEDULER] Decision:", decision["reason"])
+        return selected, decision
+
     eligible_workers = discover_workers(task_type)
     workload_sha256 = None
 
@@ -401,7 +452,8 @@ def discover_worker(task_type, policy, resolved_input=None):
         eligible_workers,
         task_type,
         policy,
-        workload_sha256=workload_sha256
+        workload_sha256=workload_sha256,
+        scheduler_state_path=scheduler_state_path
     )
 
 
@@ -576,6 +628,7 @@ def execute_remote_task(
         task_type,
         worker["node_id"]
     )
+    result["_transport_metrics"] = measure_http_payload_bytes(response)
 
     print("Task status:", result["status"])
     print(
@@ -613,9 +666,49 @@ def validate_workflow_inputs(workflow, supplied_inputs):
                     )
 
 
-def run_workflow(workflow_path, supplied_inputs, scheduler_policy):
+def run_workflow(
+    workflow_path,
+    supplied_inputs,
+    scheduler_policy,
+    scheduler_policy_path=None,
+    placement_path=None,
+    scheduler_state_path=None
+):
     workflow = load_workflow(workflow_path)
     validate_workflow_inputs(workflow, supplied_inputs)
+
+    scheduler_context = None
+    if scheduler_policy in M4_SCHEDULERS:
+        selected_policy_path = scheduler_policy_path
+        if scheduler_policy == "pinned" and selected_policy_path is not None:
+            raise ValueError("--policy is not used with pinned placement; the balanced policy is used for feasibility.")
+        policy_doc, resolved_policy_path, policy_digest = load_policy_document(
+            project_directory(), selected_policy_path
+        )
+        placement_doc = None
+        resolved_placement_path = None
+        placement_digest = None
+        if scheduler_policy == "pinned":
+            if placement_path is None:
+                raise ValueError("Pinned scheduling requires --placement.")
+            placement_doc, resolved_placement_path, placement_digest = load_placement_document(
+                project_directory(), placement_path
+            )
+        elif placement_path is not None:
+            raise ValueError("--placement is only valid with --scheduler pinned.")
+        if scheduler_state_path is not None:
+            raise ValueError("--scheduler-state applies only to the legacy stateful policies.")
+        scheduler_context = {
+            "policy": policy_doc,
+            "policy_path": str(resolved_policy_path),
+            "policy_sha256": policy_digest,
+            "placement": placement_doc,
+            "placement_path": str(resolved_placement_path) if resolved_placement_path else None,
+            "placement_sha256": placement_digest,
+            "history": load_scheduler_history(project_directory() / "runs"),
+        }
+    elif scheduler_policy_path is not None or placement_path is not None:
+        raise ValueError("--policy and --placement are only valid with M4 scheduler modes.")
 
     workflow_id = create_id("workflow")
     workflow_start = time.perf_counter()
@@ -697,10 +790,14 @@ def run_workflow(workflow_path, supplied_inputs, scheduler_policy):
                     worker, scheduling_decision = discover_worker(
                         task["type"],
                         scheduler_policy,
-                        resolved_input
+                        resolved_input,
+                        task=task,
+                        scheduler_context=scheduler_context,
+                        scheduler_state_path=scheduler_state_path
                     )
 
                     task_record["scheduling_decision"] = scheduling_decision
+                    task_record["node_id"] = worker["node_id"]
 
                     result, roundtrip_ms, http_status, execution_id = (
                         execute_remote_task(
@@ -716,6 +813,7 @@ def run_workflow(workflow_path, supplied_inputs, scheduler_policy):
                     }
                     task_states[task_id] = "completed"
 
+                    transport_metrics = result.get("_transport_metrics", {})
                     task_record.update({
                         "status": "completed",
                         "execution_id": execution_id,
@@ -723,8 +821,14 @@ def run_workflow(workflow_path, supplied_inputs, scheduler_policy):
                         "http_status": http_status,
                         "worker_metrics": result["metrics"],
                         "client_roundtrip_ms": round(roundtrip_ms, 2),
+                        "network_bytes": transport_metrics.get("network_bytes"),
+                        "network_measurement_scope": transport_metrics.get("scope"),
                         "finished_at": utc_timestamp()
                     })
+                    if scheduler_context is not None:
+                        sample = history_sample_from_task_record(task_record)
+                        if sample is not None:
+                            scheduler_context["history"].append(sample)
 
                 except Exception as error:
                     task_states[task_id] = "failed"
@@ -733,6 +837,12 @@ def run_workflow(workflow_path, supplied_inputs, scheduler_policy):
                         "error": str(error),
                         "finished_at": utc_timestamp()
                     })
+                    if isinstance(error, WorkerHTTPError):
+                        task_record["http_status"] = error.status_code
+                    if scheduler_context is not None:
+                        sample = history_sample_from_task_record(task_record)
+                        if sample is not None:
+                            scheduler_context["history"].append(sample)
                     raise
 
         workflow_output = resolve_references(
@@ -1201,9 +1311,24 @@ def main():
 
     parser.add_argument(
         "--scheduler",
-        choices=("round-robin", "first", "latency-aware"),
+        choices=("round-robin", "first", "latency-aware", "capability-aware", "pinned"),
         default="round-robin",
         help="Worker placement policy for normal workflow execution."
+    )
+
+    parser.add_argument(
+        "--policy",
+        help="M4 scheduler policy JSON path (defaults to config/policies/balanced.json)."
+    )
+
+    parser.add_argument(
+        "--placement",
+        help="Required placement JSON path when --scheduler pinned is selected."
+    )
+
+    parser.add_argument(
+        "--scheduler-state",
+        help="Optional independent state JSON path for round-robin and latency-aware policies."
     )
 
     parser.add_argument(
@@ -1238,6 +1363,30 @@ def main():
     )
 
     args = parser.parse_args()
+
+    if args.scheduler == "pinned":
+        if not args.placement:
+            parser.error("--scheduler pinned requires --placement PATH.")
+        if args.policy:
+            parser.error("--policy is not supported with pinned placement; balanced policy is used for feasibility.")
+        if args.scheduler_state:
+            parser.error("--scheduler-state cannot be combined with M4 scheduler modes.")
+    elif args.scheduler == "capability-aware":
+        if args.placement:
+            parser.error("--placement is only supported with --scheduler pinned.")
+        if args.scheduler_state:
+            parser.error("--scheduler-state cannot be combined with M4 scheduler modes.")
+    else:
+        if args.policy or args.placement:
+            parser.error("--policy and --placement require an M4 scheduler mode.")
+
+    if args.scheduler_state and args.scheduler not in ("round-robin", "latency-aware"):
+        parser.error("--scheduler-state is only supported with round-robin or latency-aware.")
+
+    if args.resilient and args.scheduler in M4_SCHEDULERS:
+        parser.error("M4 scheduler modes are currently available on the standard workflow path, not --resilient.")
+    if args.resilient and args.scheduler_state:
+        parser.error("--scheduler-state is not yet supported by the --resilient path.")
 
     project_path = project_directory()
     image_path = Path(args.image)
@@ -1288,7 +1437,10 @@ def main():
         run_workflow(
             workflow_path,
             supplied_inputs,
-            scheduler_policy=args.scheduler
+            scheduler_policy=args.scheduler,
+            scheduler_policy_path=args.policy,
+            placement_path=args.placement,
+            scheduler_state_path=args.scheduler_state
         )
 
 
