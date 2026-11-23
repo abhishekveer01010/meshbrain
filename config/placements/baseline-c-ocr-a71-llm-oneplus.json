@@ -1,0 +1,10 @@
+{
+  "schema_version": "1.0",
+  "name": "baseline-c-ocr-a71-llm-oneplus",
+  "description": "Baseline C: OCR pinned to the Samsung A71 and summarization pinned to the OnePlus.",
+  "pins": {
+    "stage:extract_text": "android-ocr-02",
+    "type:summarize": "android-ocr-01"
+  },
+  "on_unavailable": "fail"
+}

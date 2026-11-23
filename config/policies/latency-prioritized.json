@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0",
+  "name": "latency-prioritized",
+  "weights": {
+    "latency": 0.6,
+    "energy": 0.1,
+    "network_bytes": 0.1,
+    "reliability": 0.1,
+    "memory": 0.1
+  },
+  "required_components": [
+    "latency"
+  ],
+  "constraints": {
+    "max_profile_age_seconds": 15.0,
+    "max_rtt_ms": null,
+    "minimum_battery_percent": null,
+    "require_m3_manifest": false
+  },
+  "predictor": {
+    "ewma_alpha": 0.4,
+    "min_samples_for_median": 5,
+    "cold_model_penalty_ms": 2160.0
+  },
+  "priors": {
+    "latency_ms_by_task_type": {}
+  },
+  "power_class_watts_by_node": {}
+}

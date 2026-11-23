@@ -1,0 +1,10 @@
+{
+  "schema_version": "1.0",
+  "name": "baseline-a-local-only",
+  "description": "Baseline A: all supported stages pinned to the submitting Windows worker. Assumes the workflow engine is running on the Windows worker host.",
+  "pins": {
+    "type:ocr": "windows-llm-01",
+    "type:summarize": "windows-llm-01"
+  },
+  "on_unavailable": "fail"
+}
