@@ -1282,6 +1282,7 @@ def main():
             execute_remote_task_fn=execute_remote_task,
             sha256_file=sha256_file,
             save_run_record_fn=save_run_record,
+            get_registry_nodes_fn=get_registry_nodes,
         )
     else:
         run_workflow(

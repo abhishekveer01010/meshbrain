@@ -12,6 +12,10 @@ from flask import Flask, request, jsonify
 from zeroconf import ServiceInfo, Zeroconf
 
 from meshbrain_config import load_config
+from meshbrain_coordinator_membership import (
+    CoordinatorMembership,
+    MembershipError,
+)
 
 
 app = Flask(__name__)
@@ -32,8 +36,11 @@ SERVICE_NAME = (
     "MeshBrain Coordinator._meshbrain._tcp.local."
 )
 
-nodes = {}
-registry_lock = threading.RLock()
+HEARTBEAT_INTERVAL_SECONDS = 5.0
+membership_registry = CoordinatorMembership(
+    heartbeat_timeout_seconds=HEARTBEAT_TIMEOUT,
+    heartbeat_interval_seconds=HEARTBEAT_INTERVAL_SECONDS,
+)
 
 
 def is_authorized():
@@ -162,7 +169,8 @@ def health():
     return jsonify({
         "coordinator": "meshbrain",
         "status": "online",
-        "protocol_version": "1.0"
+        "protocol_version": "1.0",
+        "coordinator_epoch": membership_registry.coordinator_epoch
     })
 
 
@@ -177,6 +185,7 @@ def register_node():
 
     node_id = data.get("node_id")
     base_url = data.get("base_url")
+    session_id = data.get("session_id")
 
     if not isinstance(node_id, str) or not node_id.strip():
         return jsonify({
@@ -189,7 +198,6 @@ def register_node():
         }), 400
 
     base_url = base_url.rstrip("/")
-
     parsed = urlparse(base_url)
 
     if (
@@ -210,7 +218,6 @@ def register_node():
             f"{base_url}/capabilities",
             timeout=5
         )
-
         response.raise_for_status()
         capabilities = response.json()
 
@@ -220,48 +227,27 @@ def register_node():
             "details": str(error)
         }), 503
 
-    if not isinstance(capabilities, dict):
+    try:
+        registered = membership_registry.register_node(
+            node_id=node_id,
+            base_url=base_url,
+            capabilities=capabilities,
+            session_id=session_id,
+        )
+
+    except MembershipError as error:
         return jsonify({
-            "error": "Invalid capabilities response"
-        }), 400
-
-    if capabilities.get("node_id") != node_id:
-        return jsonify({
-            "error": "Worker identity mismatch"
-        }), 400
-
-    tasks = capabilities.get("tasks", [])
-
-    if (
-        not isinstance(tasks, list)
-        or not all(isinstance(task, str) for task in tasks)
-    ):
-        return jsonify({
-            "error": "Invalid worker task capabilities"
-        }), 400
-
-    current_time = time.time()
-
-    with registry_lock:
-        previous = nodes.get(node_id, {})
-
-        nodes[node_id] = {
-            "node_id": node_id,
-            "base_url": base_url,
-            "tasks": tasks,
-            "capabilities": capabilities,
-            "first_seen": previous.get(
-                "first_seen",
-                current_time
-            ),
-            "last_seen": current_time,
-            "metrics": previous.get("metrics", {})
-        }
+            "error": str(error),
+            "code": error.error_code,
+        }), error.status_code
 
     return jsonify({
         "status": "registered",
-        "node_id": node_id,
-        "tasks": tasks
+        "node_id": registered["node_id"],
+        "tasks": registered["tasks"],
+        "incarnation": registered["incarnation"],
+        "incarnation_number": registered["incarnation_number"],
+        "coordinator_epoch": registered["coordinator_epoch"],
     })
 
 
@@ -276,6 +262,9 @@ def heartbeat():
 
     node_id = data.get("node_id")
     metrics = data.get("metrics", {})
+    session_id = data.get("session_id")
+    incarnation = data.get("incarnation")
+    capabilities = data.get("capabilities")
 
     if not isinstance(node_id, str) or not node_id:
         return jsonify({
@@ -287,75 +276,27 @@ def heartbeat():
             "error": "metrics must be an object"
         }), 400
 
-    with registry_lock:
-        if node_id not in nodes:
-            return jsonify({
-                "error": "Node not registered"
-            }), 404
+    try:
+        result = membership_registry.heartbeat(
+            node_id=node_id,
+            metrics=metrics,
+            session_id=session_id,
+            incarnation=incarnation,
+            capabilities=capabilities,
+        )
 
-        node = nodes[node_id]
-        node["last_seen"] = time.time()
+    except MembershipError as error:
+        return jsonify({
+            "error": str(error),
+            "code": error.error_code,
+        }), error.status_code
 
-        if metrics:
-            node["metrics"] = metrics
-
-    return jsonify({
-        "status": "heartbeat_received",
-        "node_id": node_id
-    })
+    return jsonify(result)
 
 
 @app.get("/nodes")
 def list_nodes():
-    current_time = time.time()
-
-    with registry_lock:
-        snapshot = [
-            dict(node)
-            for node in nodes.values()
-        ]
-
-    result = []
-
-    for node in snapshot:
-        heartbeat_age = (
-            current_time - node["last_seen"]
-        )
-
-        metrics = node.get("metrics", {})
-
-        sampled_at = metrics.get("metrics_sampled_at")
-
-        metrics_age = None
-
-        if isinstance(sampled_at, (int, float)):
-            metrics_age = round(
-                max(0, current_time - sampled_at),
-                2
-            )
-
-        result.append({
-            "node_id": node["node_id"],
-            "base_url": node["base_url"],
-            "tasks": node["tasks"],
-            "capabilities": node["capabilities"],
-            "status": (
-                "online"
-                if heartbeat_age <= HEARTBEAT_TIMEOUT
-                else "offline"
-            ),
-            "last_seen_seconds_ago": round(
-                heartbeat_age,
-                2
-            ),
-            "metrics_age_seconds": metrics_age,
-            "metrics": metrics
-        })
-
-    return jsonify({
-        "node_count": len(result),
-        "nodes": result
-    })
+    return jsonify(membership_registry.snapshot())
 
 
 if __name__ == "__main__":

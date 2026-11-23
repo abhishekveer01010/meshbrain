@@ -702,9 +702,8 @@ def health():
     })
 
 
-@app.get("/capabilities")
-def capabilities():
-    return jsonify({
+def build_capabilities():
+    return {
         "protocol_version": "1.0",
         "node_id": NODE_ID,
         "tasks": list(EXECUTORS.keys()),
@@ -724,7 +723,12 @@ def capabilities():
             }
         },
         "max_concurrent_tasks": MAX_CONCURRENT_TASKS
-    })
+    }
+
+
+@app.get("/capabilities")
+def capabilities():
+    return jsonify(build_capabilities())
 
 
 @app.post("/execute")
@@ -823,7 +827,8 @@ if __name__ == "__main__":
         config=CONFIG,
         metrics_provider=read_system_metrics,
         heartbeat_interval=HEARTBEAT_INTERVAL,
-        metrics_refresh_interval=METRICS_REFRESH_INTERVAL
+        metrics_refresh_interval=METRICS_REFRESH_INTERVAL,
+        capabilities_provider=build_capabilities
     )
 
     membership.start()

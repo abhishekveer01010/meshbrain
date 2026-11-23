@@ -362,8 +362,7 @@ def is_llm_server_healthy(force_refresh=False):
     return healthy
 
 
-@app.get("/capabilities")
-def capabilities():
+def build_capabilities(force_llm_refresh=False):
     tasks = ["ocr"]
     engines = {
         "ocr": {
@@ -374,7 +373,7 @@ def capabilities():
         }
     }
 
-    llm_available = is_llm_server_healthy()
+    llm_available = is_llm_server_healthy(force_refresh=force_llm_refresh)
     if llm_available:
         tasks.append("summarize")
         engines["summarize"] = {
@@ -386,7 +385,7 @@ def capabilities():
             "output_type": "summary"
         }
 
-    return jsonify({
+    return {
         "protocol_version": "1.0",
         "node_id": NODE_ID,
         "tasks": tasks,
@@ -394,7 +393,16 @@ def capabilities():
         "max_concurrent_tasks": MAX_CONCURRENT_TASKS,
         "max_image_size_bytes": MAX_IMAGE_SIZE,
         "llm_available": llm_available
-    })
+    }
+
+
+@app.get("/capabilities")
+def capabilities():
+    return jsonify(build_capabilities())
+
+
+def membership_capabilities():
+    return build_capabilities(force_llm_refresh=True)
 
 
 def execute_summarization_task(task):
@@ -1042,7 +1050,8 @@ if __name__ == "__main__":
         config=CONFIG,
         metrics_provider=get_system_metrics,
         heartbeat_interval=HEARTBEAT_INTERVAL,
-        metrics_refresh_interval=METRICS_REFRESH_INTERVAL
+        metrics_refresh_interval=METRICS_REFRESH_INTERVAL,
+        capabilities_provider=membership_capabilities
     )
 
     membership.start()

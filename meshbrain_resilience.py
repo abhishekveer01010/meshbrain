@@ -13,6 +13,88 @@ from pathlib import Path
 from meshbrain_dag import get_ready_tasks, load_workflow, resolve_references
 
 
+
+MEMBERSHIP_FENCE_CODES = {
+    "NODE_MISSING",
+    "NODE_JOINING",
+    "NODE_NOT_ONLINE",
+    "NODE_SUSPECT",
+    "NODE_OFFLINE",
+    "INCARNATION_CHANGED",
+    "CAPABILITY_WITHDRAWN",
+    "MEMBERSHIP_UNAVAILABLE",
+    "INVALID_MEMBERSHIP_SNAPSHOT",
+}
+
+
+class MembershipFenceError(RuntimeError):
+    def __init__(self, error_code, message):
+        super().__init__(message)
+        self.error_code = error_code
+
+
+def membership_failure_code(selected_worker, task_type, registry_nodes):
+    if not isinstance(registry_nodes, list):
+        return "INVALID_MEMBERSHIP_SNAPSHOT"
+
+    node_id = selected_worker.get("node_id")
+    current = next(
+        (node for node in registry_nodes
+         if isinstance(node, dict) and node.get("node_id") == node_id),
+        None,
+    )
+    if current is None:
+        return "NODE_MISSING"
+
+    dispatched_incarnation = selected_worker.get("incarnation")
+    current_incarnation = current.get("incarnation")
+    if (
+        dispatched_incarnation is not None
+        and current_incarnation != dispatched_incarnation
+    ):
+        return "INCARNATION_CHANGED"
+
+    status = current.get("status")
+    if status == "suspect":
+        return "NODE_SUSPECT"
+    if status == "offline":
+        return "NODE_OFFLINE"
+    if status == "joining":
+        return "NODE_JOINING"
+    if status != "online":
+        return "NODE_NOT_ONLINE"
+
+    tasks = current.get("tasks", [])
+    if not isinstance(tasks, list) or task_type not in tasks:
+        return "CAPABILITY_WITHDRAWN"
+
+    return None
+
+
+def validate_current_membership(selected_worker, task_type, get_registry_nodes_fn):
+    if get_registry_nodes_fn is None:
+        return
+
+    try:
+        registry_nodes = get_registry_nodes_fn()
+    except Exception as error:
+        raise MembershipFenceError(
+            "MEMBERSHIP_UNAVAILABLE",
+            f"Could not validate worker membership: {error}",
+        ) from error
+
+    error_code = membership_failure_code(
+        selected_worker,
+        task_type,
+        registry_nodes,
+    )
+    if error_code is not None:
+        raise MembershipFenceError(
+            error_code,
+            f"Worker {selected_worker.get('node_id')} failed membership validation ({error_code}).",
+        )
+
+
 def _utc_now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -260,6 +342,36 @@ class ResilienceStore:
                 (status, error_code, _utc_now(), attempt_id),
             )
 
+    def fence_attempt(self, attempt_id, error_code):
+        if error_code not in MEMBERSHIP_FENCE_CODES:
+            raise ValueError(f"Unsupported membership fence code: {error_code}")
+
+        now = _utc_now()
+        with self._db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT status, accepted FROM attempts WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            if row is None or row["accepted"]:
+                connection.commit()
+                return False
+
+            if row["status"] not in ("dispatched", "expired"):
+                connection.commit()
+                return False
+
+            cursor = connection.execute(
+                """UPDATE attempts
+                   SET status = 'expired', error_code = ?,
+                       finished_at = COALESCE(finished_at, ?)
+                   WHERE attempt_id = ? AND accepted = 0
+                     AND status IN ('dispatched', 'expired')""",
+                (error_code, now, attempt_id),
+            )
+            connection.commit()
+            return cursor.rowcount == 1
+
     def expire_dispatched_attempts(self, workflow_id):
         with self._db() as connection:
             connection.execute(
@@ -282,6 +394,29 @@ class ResilienceStore:
         )
         with self._db() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            attempt = connection.execute(
+                "SELECT status, error_code, accepted FROM attempts WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            if attempt is None:
+                connection.rollback()
+                raise KeyError(f"Attempt not found: {attempt_id}")
+
+            if attempt["error_code"] in MEMBERSHIP_FENCE_CODES:
+                connection.execute(
+                    """UPDATE attempts SET status = 'expired', accepted = 0,
+                       result_sha256 = ?, execution_ms = ?, roundtrip_ms = ?,
+                       consistency = 'stale_membership', finished_at = ?
+                       WHERE attempt_id = ? AND accepted = 0""",
+                    (digest, execution_ms, estimated_rtt_ms, now, attempt_id),
+                )
+                connection.commit()
+                return {
+                    "accepted": False,
+                    "sha256": digest,
+                    "consistency": "stale_membership",
+                }
+
             cursor = connection.execute(
                 """UPDATE stages
                    SET status = 'completed', winning_attempt_id = ?,
@@ -400,6 +535,8 @@ def _execute_stage(
     select_worker_fn,
     execute_remote_task_fn,
     sha256_file,
+    get_registry_nodes_fn=None,
+    membership_poll_seconds=1.0,
 ):
     logical_task_id = f"{workflow_id}:{task['id']}"
     max_attempts = int(resilience_config["max_attempts"])
@@ -469,6 +606,7 @@ def _execute_stage(
             current_attempt_no=attempt_no,
             completion_event=completion,
             attempt_outcome=outcome,
+            current_registry_fn=get_registry_nodes_fn,
         ):
             try:
                 result, roundtrip_ms, http_status, wire_task_id = execute_remote_task_fn(
@@ -480,6 +618,12 @@ def _execute_stage(
                     logical_task_id=current_logical_task_id,
                     attempt_no=current_attempt_no,
                 )
+                validate_current_membership(
+                    current_selected,
+                    task["type"],
+                    current_registry_fn,
+                )
+
                 worker_metrics = result.get("metrics", {})
                 execution_ms = worker_metrics.get("execution_time_ms")
                 persisted = store.complete_attempt(
@@ -490,7 +634,11 @@ def _execute_stage(
                     float(roundtrip_ms),
                 )
                 attempt_outcome.update({
-                    "kind": "completed",
+                    "kind": (
+                        "fenced"
+                        if persisted["consistency"] == "stale_membership"
+                        else "completed"
+                    ),
                     "accepted": persisted["accepted"],
                     "result": result,
                     "roundtrip_ms": roundtrip_ms,
@@ -499,25 +647,83 @@ def _execute_stage(
                     "consistency": persisted["consistency"],
                 })
             except Exception as error:
-                status_code = getattr(error, "status_code", None)
-                if status_code == 429:
-                    store.mark_attempt(current_attempt_id, "deferred", "WORKER_BUSY")
-                    attempt_outcome.update({"kind": "deferred", "error": str(error)})
+                if isinstance(error, MembershipFenceError):
+                    store.fence_attempt(current_attempt_id, error.error_code)
+                    attempt_outcome.update({
+                        "kind": "fenced",
+                        "error": str(error),
+                        "error_code": error.error_code,
+                    })
                 else:
-                    store.mark_attempt(current_attempt_id, "failed", type(error).__name__)
-                    attempt_outcome.update({"kind": "failed", "error": str(error)})
+                    status_code = getattr(error, "status_code", None)
+                    if status_code == 429:
+                        try:
+                            validate_current_membership(
+                                current_selected,
+                                task["type"],
+                                current_registry_fn,
+                            )
+                        except MembershipFenceError as membership_error:
+                            store.fence_attempt(
+                                current_attempt_id,
+                                membership_error.error_code,
+                            )
+                            attempt_outcome.update({
+                                "kind": "fenced",
+                                "error": str(membership_error),
+                                "error_code": membership_error.error_code,
+                            })
+                        else:
+                            store.mark_attempt(current_attempt_id, "deferred", "WORKER_BUSY")
+                            attempt_outcome.update({"kind": "deferred", "error": str(error)})
+                    else:
+                        store.mark_attempt(current_attempt_id, "failed", type(error).__name__)
+                        attempt_outcome.update({"kind": "failed", "error": str(error)})
             finally:
                 completion_event.set()
 
         threading.Thread(target=worker_call, daemon=True).start()
         deadline = time.monotonic() + lease
+        membership_poll = max(0.1, float(membership_poll_seconds))
+        next_membership_poll = time.monotonic()
         expired = False
 
         while not completion.wait(timeout=supervisor_poll):
             stage = store.get_stage(logical_task_id)
             if stage and stage["status"] == "completed":
                 return json.loads(stage["output_json"])
-            if time.monotonic() >= deadline:
+
+            now_monotonic = time.monotonic()
+            if (
+                get_registry_nodes_fn is not None
+                and now_monotonic >= next_membership_poll
+            ):
+                next_membership_poll = now_monotonic + membership_poll
+                try:
+                    current_nodes = get_registry_nodes_fn()
+                except Exception as error:
+                    print(
+                        "[M2] Membership poll unavailable; lease remains active:",
+                        error,
+                    )
+                else:
+                    fence_code = membership_failure_code(
+                        selected,
+                        task["type"],
+                        current_nodes,
+                    )
+                    if fence_code is not None:
+                        expired = True
+                        store.fence_attempt(attempt_id, fence_code)
+                        excluded_nodes.add(selected["node_id"])
+                        consumed_attempts += 1
+                        print(
+                            f"[M2] Attempt fenced: {task['id']} on "
+                            f"{selected['node_id']} ({fence_code})"
+                        )
+                        break
+
+            if now_monotonic >= deadline:
                 expired = True
                 store.mark_attempt(attempt_id, "expired", "LEASE_EXPIRED")
                 excluded_nodes.add(selected["node_id"])
@@ -534,6 +740,16 @@ def _execute_stage(
                 return json.loads(stage["output_json"])
             consumed_attempts += 1
             excluded_nodes.add(selected["node_id"])
+            continue
+
+        if outcome.get("kind") == "fenced":
+            if not expired:
+                consumed_attempts += 1
+                excluded_nodes.add(selected["node_id"])
+            print(
+                f"[M2] Reassigning after membership fence: "
+                f"{outcome.get('error_code', 'STALE_MEMBERSHIP')}"
+            )
             continue
 
         if outcome.get("kind") == "deferred":
@@ -572,6 +788,7 @@ def run_resilient_workflow(
     execute_remote_task_fn,
     sha256_file,
     save_run_record_fn,
+    get_registry_nodes_fn=None,
 ):
     database_path = Path(project_directory) / "data" / "state" / "meshbrain.db"
     store = ResilienceStore(database_path)
@@ -643,6 +860,10 @@ def run_resilient_workflow(
                     select_worker_fn,
                     execute_remote_task_fn,
                     sha256_file,
+                    get_registry_nodes_fn=get_registry_nodes_fn,
+                    membership_poll_seconds=resilience_config.get(
+                        "membership_poll_seconds", 1.0
+                    ),
                 )
                 task_results[task_id] = {"output": output}
                 task_states[task_id] = "completed"
