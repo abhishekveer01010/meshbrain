@@ -7,10 +7,21 @@ import threading
 import subprocess
 import tempfile
 import requests
+import copy
+import platform
+import shutil
 
 from flask import Flask, request, jsonify
 from meshbrain_config import load_config
 from meshbrain_membership import WorkerMembership
+from meshbrain_capabilities import (
+    CAPABILITY_CONTRACT_VERSION,
+    RUNTIME_PROFILE_SCHEMA_VERSION,
+    derive_available_tasks,
+    make_measurement,
+    validate_capability_document,
+)
+from meshbrain_executor_registry import ExecutorRegistry, ExecutorSpec
 
 
 app = Flask(__name__)
@@ -55,7 +66,9 @@ app.config["MAX_CONTENT_LENGTH"] = MAX_IMAGE_SIZE + 65536
 
 task_slots = threading.BoundedSemaphore(MAX_CONCURRENT_TASKS)
 
-_LLM_HEALTH_CACHE = {"checked_at": 0.0, "healthy": False}
+_LLM_HEALTH_CACHE = {"checked_at": 0.0, "healthy": False, "sampled_at": None}
+_RESOURCE_METRICS_CACHE = {}
+_RESOURCE_METRICS_LOCK = threading.Lock()
 _LLM_HEALTH_LOCK = threading.Lock()
 
 
@@ -307,6 +320,9 @@ def get_system_metrics():
 
     metrics.update(worker_cpu_metrics)
     metrics.update(read_battery_metrics())
+    with _RESOURCE_METRICS_LOCK:
+        _RESOURCE_METRICS_CACHE.clear()
+        _RESOURCE_METRICS_CACHE.update(copy.deepcopy(metrics))
     return metrics
 
 
@@ -355,45 +371,191 @@ def is_llm_server_healthy(force_refresh=False):
     except requests.RequestException:
         healthy = False
 
+    sampled_at = time.time()
     with _LLM_HEALTH_LOCK:
         _LLM_HEALTH_CACHE["checked_at"] = time.monotonic()
         _LLM_HEALTH_CACHE["healthy"] = healthy
+        _LLM_HEALTH_CACHE["sampled_at"] = sampled_at
 
     return healthy
 
 
+def _llm_runtime_snapshot(force_refresh=False):
+    available = is_llm_server_healthy(force_refresh=force_refresh)
+    with _LLM_HEALTH_LOCK:
+        sampled_at = _LLM_HEALTH_CACHE.get("sampled_at")
+    if not isinstance(sampled_at, (int, float)) or sampled_at <= 0:
+        sampled_at = time.time()
+    return {
+        "available": available,
+        "loaded": None,
+        "warm": None,
+        "sampled_at": sampled_at,
+        "reason": None if available else "llm_server_unhealthy",
+    }
+
+
+def _read_hardware_manifest():
+    try:
+        architecture = platform.machine() or None
+    except (OSError, RuntimeError):
+        architecture = None
+
+    logical_cores = os.cpu_count()
+    if not isinstance(logical_cores, int) or isinstance(logical_cores, bool) or logical_cores <= 0:
+        logical_cores = None
+
+    memory_total_mb = read_memory_metrics().get("memory_total_mb")
+    if not isinstance(memory_total_mb, (int, float)) or isinstance(memory_total_mb, bool) or memory_total_mb <= 0:
+        memory_total_mb = None
+
+    gpu_status = "unused" if str(LLM_BACKEND).strip().upper() == "CPU" else "unknown"
+    return {
+        "architecture": architecture,
+        "logical_cores": logical_cores,
+        "memory_total_mb": memory_total_mb,
+        "gpu": {"status": gpu_status},
+    }
+
+
+def _build_runtime_resource_measurements():
+    with _RESOURCE_METRICS_LOCK:
+        metrics = copy.deepcopy(_RESOURCE_METRICS_CACHE)
+
+    measurements = {}
+    definitions = (
+        (
+            "worker_cpu_utilization_percent_device_capacity",
+            "worker_cpu_utilization_percent_device_capacity",
+            "percent",
+            "worker_cpu_measurement_source",
+            "worker_cpu_sampled_at",
+            "worker_cpu_measurement_valid",
+            "os_times_process_plus_terminated_children",
+        ),
+        (
+            "memory_available_mb",
+            "memory_available_mb",
+            "MB",
+            "memory_measurement_source",
+            "memory_sampled_at",
+            "memory_measurement_valid",
+            "proc_meminfo",
+        ),
+        (
+            "battery_percent",
+            "battery_percent",
+            "percent",
+            None,
+            "battery_sampled_at",
+            "battery_measurement_valid",
+            "termux-battery-status",
+        ),
+    )
+
+    for name, value_key, unit, source_key, timestamp_key, valid_key, fallback_source in definitions:
+        sampled_at = metrics.get(timestamp_key)
+        if not isinstance(sampled_at, (int, float)) or isinstance(sampled_at, bool) or sampled_at <= 0:
+            continue
+        value = metrics.get(value_key)
+        valid = (
+            metrics.get(valid_key) is True
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+        )
+        source = metrics.get(source_key) if source_key else fallback_source
+        measurements[name] = make_measurement(
+            value=value if valid else None,
+            unit=unit,
+            source=source or fallback_source,
+            sampled_at=sampled_at,
+            valid=valid,
+        )
+
+    return measurements
+
+
 def build_capabilities(force_llm_refresh=False):
-    tasks = ["ocr"]
+    llm_state = _llm_runtime_snapshot(force_refresh=force_llm_refresh)
+    sampled_at = time.time()
+    tesseract_available = shutil.which("tesseract") is not None
+
+    manifest = EXECUTOR_REGISTRY.build_manifest(
+        models={
+            "summary_model": {
+                "runtime": "llama.cpp",
+                "name": LLM_MODEL_NAME,
+                "memory_required_mb": None,
+            }
+        },
+        hardware=_read_hardware_manifest(),
+    )
+
+    runtime_profile = {
+        "schema_version": RUNTIME_PROFILE_SCHEMA_VERSION,
+        "sampled_at": sampled_at,
+        "executors": {
+            "ocr": {
+                "available": tesseract_available,
+                "status": "ready" if tesseract_available else "unavailable",
+                "sampled_at": sampled_at,
+                "reason": None if tesseract_available else "tesseract_not_found",
+            },
+            "summarize": {
+                "available": llm_state["available"],
+                "status": "ready" if llm_state["available"] else "unavailable",
+                "sampled_at": llm_state["sampled_at"],
+                "reason": llm_state["reason"],
+            },
+        },
+        "models": {
+            "summary_model": {
+                "available": llm_state["available"],
+                "loaded": None,
+                "warm": None,
+                "sampled_at": llm_state["sampled_at"],
+                "reason": llm_state["reason"],
+            }
+        },
+        "resources": _build_runtime_resource_measurements(),
+    }
+
+    tasks = derive_available_tasks(manifest, runtime_profile)
     engines = {
         "ocr": {
             "runtime": "Tesseract",
             "languages": [OCR_LANGUAGE],
             "input_type": "image",
-            "output_type": "text"
+            "output_type": "text",
         }
     }
-
-    llm_available = is_llm_server_healthy(force_refresh=force_llm_refresh)
-    if llm_available:
-        tasks.append("summarize")
+    if llm_state["available"]:
         engines["summarize"] = {
             "runtime": "llama.cpp",
             "model": LLM_MODEL_NAME,
             "backend": LLM_BACKEND,
             "context_tokens": LLM_CONTEXT_TOKENS,
             "input_type": "text",
-            "output_type": "summary"
+            "output_type": "summary",
         }
 
-    return {
+    document = {
         "protocol_version": "1.0",
+        "capability_contract_version": CAPABILITY_CONTRACT_VERSION,
         "node_id": NODE_ID,
         "tasks": tasks,
         "engines": engines,
+        "manifest": manifest,
+        "runtime_profile": runtime_profile,
         "max_concurrent_tasks": MAX_CONCURRENT_TASKS,
         "max_image_size_bytes": MAX_IMAGE_SIZE,
-        "llm_available": llm_available
+        "llm_available": llm_state["available"],
     }
+    return validate_capability_document(
+        document,
+        expected_node_id=NODE_ID,
+        require_m3=True,
+    )
 
 
 @app.get("/capabilities")
@@ -648,176 +810,12 @@ def execute_summarization_task(task):
     })
 
 
-@app.post("/execute")
-def execute():
-    if request.headers.get("X-MeshBrain-Token") != API_TOKEN:
-        return jsonify({
-            "error": "Unauthorized"
-        }), 401
-
-    if request.is_json:
-        task = request.get_json(silent=True)
-        if not isinstance(task, dict):
-            return error_response(
-                {},
-                "INVALID_TASK_ENVELOPE",
-                "Task envelope must be a JSON object.",
-                400
-            )
-
-        if task.get("protocol_version") != "1.0":
-            return error_response(
-                task,
-                "UNSUPPORTED_PROTOCOL",
-                "Expected protocol version 1.0.",
-                400
-            )
-
-        for field in ("workflow_id", "task_id"):
-            value = task.get(field)
-            if not isinstance(value, str) or not value.strip() or len(value) > 128:
-                return error_response(
-                    task,
-                    "INVALID_IDENTIFIER",
-                    f"A valid {field} of at most 128 characters is required.",
-                    400
-                )
-
-        if task.get("task_type") != "summarize":
-            return error_response(
-                task,
-                "UNSUPPORTED_TASK",
-                "JSON requests support the summarize task. OCR requires multipart/form-data.",
-                415
-            )
-
-        if not isinstance(task.get("input", {}), dict):
-            return error_response(
-                task,
-                "INVALID_INPUT",
-                "Task input must be a JSON object.",
-                400
-            )
-
-        if not isinstance(task.get("parameters", {}), dict):
-            return error_response(
-                task,
-                "INVALID_PARAMETERS",
-                "Task parameters must be a JSON object.",
-                400
-            )
-
-        if not task_slots.acquire(blocking=False):
-            return error_response(
-                task,
-                "WORKER_BUSY",
-                "Worker has reached its concurrent task limit.",
-                429
-            )
-
-        try:
-            return execute_summarization_task(task)
-        finally:
-            task_slots.release()
-
-    if request.mimetype != "multipart/form-data":
-        return error_response(
-            {},
-            "INVALID_CONTENT_TYPE",
-            "OCR tasks require multipart/form-data.",
-            415
-        )
-
-    task_data = request.form.get("task")
-
-    if not task_data:
-        return error_response(
-            {},
-            "MISSING_TASK_ENVELOPE",
-            "Multipart field 'task' is required.",
-            400
-        )
-
-    try:
-        task = json.loads(task_data)
-    except ValueError:
-        return error_response(
-            {},
-            "INVALID_TASK_JSON",
-            "Task envelope contains invalid JSON.",
-            400
-        )
-
-    if not isinstance(task, dict):
-        return error_response(
-            {},
-            "INVALID_TASK_ENVELOPE",
-            "Task envelope must be a JSON object.",
-            400
-        )
-
-    if task.get("protocol_version") != "1.0":
-        return error_response(
-            task,
-            "UNSUPPORTED_PROTOCOL",
-            "Expected protocol version 1.0.",
-            400
-        )
-
+def execute_ocr_task(task):
     workflow_id = task.get("workflow_id")
     task_id = task.get("task_id")
     task_type = task.get("task_type")
     task_input = task.get("input", {})
-
-    if not isinstance(workflow_id, str) or not workflow_id.strip():
-        return error_response(
-            task,
-            "INVALID_WORKFLOW_ID",
-            "A valid workflow_id is required.",
-            400
-        )
-
-    if not isinstance(task_id, str) or not task_id.strip():
-        return error_response(
-            task,
-            "INVALID_TASK_ID",
-            "A valid task_id is required.",
-            400
-        )
-
-    if len(workflow_id) > 128 or len(task_id) > 128:
-        return error_response(
-            task,
-            "INVALID_IDENTIFIER_LENGTH",
-            "Workflow and task IDs cannot exceed 128 characters.",
-            400
-        )
-
-    if task_type != "ocr":
-        return error_response(
-            task,
-            "UNSUPPORTED_TASK",
-            "This worker supports only ocr.",
-            400
-        )
-
-    if not isinstance(task_input, dict):
-        return error_response(
-            task,
-            "INVALID_INPUT",
-            "Task input must be a JSON object.",
-            400
-        )
-
     parameters = task.get("parameters", {})
-
-    if not isinstance(parameters, dict):
-        return error_response(
-            task,
-            "INVALID_PARAMETERS",
-            "Task parameters must be a JSON object.",
-            400
-        )
 
     psm = parameters.get("page_segmentation_mode", DEFAULT_PSM)
 
@@ -1030,6 +1028,202 @@ def execute():
                 os.remove(temp_path)
             except OSError:
                 pass
+
+
+EXECUTOR_REGISTRY = ExecutorRegistry()
+EXECUTOR_REGISTRY.register(ExecutorSpec(
+    task_type="ocr",
+    executor_id="tesseract_ocr",
+    version="1.0.0",
+    transport="multipart/form-data",
+    input_contract={"type": "image", "formats": sorted(ALLOWED_EXTENSIONS)},
+    output_contract={"type": "text"},
+    runtime={"name": "Tesseract", "executable": "tesseract", "languages": [OCR_LANGUAGE]},
+    handler=execute_ocr_task,
+    resource_requirements={"memory_min_mb": None, "logical_cores_min": None, "gpu_required": False},
+))
+EXECUTOR_REGISTRY.register(ExecutorSpec(
+    task_type="summarize",
+    executor_id="llama_cpp_summarizer",
+    version="1.0.0",
+    transport="application/json",
+    input_contract={"type": "text"},
+    output_contract={"type": "summary"},
+    runtime={"name": "llama.cpp", "model_id": "summary_model", "backend": LLM_BACKEND},
+    handler=execute_summarization_task,
+    resource_requirements={"memory_min_mb": None, "logical_cores_min": None, "gpu_required": False if str(LLM_BACKEND).strip().upper() == "CPU" else None},
+))
+
+
+@app.post("/execute")
+def execute():
+    if request.headers.get("X-MeshBrain-Token") != API_TOKEN:
+        return jsonify({
+            "error": "Unauthorized"
+        }), 401
+
+    if request.is_json:
+        task = request.get_json(silent=True)
+        if not isinstance(task, dict):
+            return error_response(
+                {},
+                "INVALID_TASK_ENVELOPE",
+                "Task envelope must be a JSON object.",
+                400
+            )
+
+        if task.get("protocol_version") != "1.0":
+            return error_response(
+                task,
+                "UNSUPPORTED_PROTOCOL",
+                "Expected protocol version 1.0.",
+                400
+            )
+
+        for field in ("workflow_id", "task_id"):
+            value = task.get(field)
+            if not isinstance(value, str) or not value.strip() or len(value) > 128:
+                return error_response(
+                    task,
+                    "INVALID_IDENTIFIER",
+                    f"A valid {field} of at most 128 characters is required.",
+                    400
+                )
+
+        if task.get("task_type") != "summarize":
+            return error_response(
+                task,
+                "UNSUPPORTED_TASK",
+                "JSON requests support the summarize task. OCR requires multipart/form-data.",
+                415
+            )
+
+        if not isinstance(task.get("input", {}), dict):
+            return error_response(
+                task,
+                "INVALID_INPUT",
+                "Task input must be a JSON object.",
+                400
+            )
+
+        if not isinstance(task.get("parameters", {}), dict):
+            return error_response(
+                task,
+                "INVALID_PARAMETERS",
+                "Task parameters must be a JSON object.",
+                400
+            )
+
+        if not task_slots.acquire(blocking=False):
+            return error_response(
+                task,
+                "WORKER_BUSY",
+                "Worker has reached its concurrent task limit.",
+                429
+            )
+
+        try:
+            return EXECUTOR_REGISTRY.dispatch("summarize", task)
+        finally:
+            task_slots.release()
+
+    if request.mimetype != "multipart/form-data":
+        return error_response(
+            {},
+            "INVALID_CONTENT_TYPE",
+            "OCR tasks require multipart/form-data.",
+            415
+        )
+
+    task_data = request.form.get("task")
+    if not task_data:
+        return error_response(
+            {},
+            "MISSING_TASK_ENVELOPE",
+            "Multipart field 'task' is required.",
+            400
+        )
+
+    try:
+        task = json.loads(task_data)
+    except ValueError:
+        return error_response(
+            {},
+            "INVALID_TASK_JSON",
+            "Task envelope contains invalid JSON.",
+            400
+        )
+
+    if not isinstance(task, dict):
+        return error_response(
+            {},
+            "INVALID_TASK_ENVELOPE",
+            "Task envelope must be a JSON object.",
+            400
+        )
+
+    if task.get("protocol_version") != "1.0":
+        return error_response(
+            task,
+            "UNSUPPORTED_PROTOCOL",
+            "Expected protocol version 1.0.",
+            400
+        )
+
+    workflow_id = task.get("workflow_id")
+    task_id = task.get("task_id")
+    task_type = task.get("task_type")
+    task_input = task.get("input", {})
+
+    if not isinstance(workflow_id, str) or not workflow_id.strip():
+        return error_response(
+            task,
+            "INVALID_WORKFLOW_ID",
+            "A valid workflow_id is required.",
+            400
+        )
+
+    if not isinstance(task_id, str) or not task_id.strip():
+        return error_response(
+            task,
+            "INVALID_TASK_ID",
+            "A valid task_id is required.",
+            400
+        )
+
+    if len(workflow_id) > 128 or len(task_id) > 128:
+        return error_response(
+            task,
+            "INVALID_IDENTIFIER_LENGTH",
+            "Workflow and task IDs cannot exceed 128 characters.",
+            400
+        )
+
+    if task_type != "ocr":
+        return error_response(
+            task,
+            "UNSUPPORTED_TASK",
+            "This worker supports only ocr.",
+            400
+        )
+
+    if not isinstance(task_input, dict):
+        return error_response(
+            task,
+            "INVALID_INPUT",
+            "Task input must be a JSON object.",
+            400
+        )
+
+    if not isinstance(task.get("parameters", {}), dict):
+        return error_response(
+            task,
+            "INVALID_PARAMETERS",
+            "Task parameters must be a JSON object.",
+            400
+        )
+
+    return EXECUTOR_REGISTRY.dispatch("ocr", task)
 
 
 @app.errorhandler(413)
