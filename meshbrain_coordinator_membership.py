@@ -3,6 +3,12 @@ import threading
 import time
 import uuid
 
+from meshbrain_capabilities import (
+    PROTOCOL_VERSION,
+    CapabilityValidationError,
+    validate_capability_document,
+)
+
 
 class MembershipError(Exception):
     def __init__(self, status_code, error_code, message):
@@ -40,7 +46,7 @@ class CoordinatorMembership:
         self._lock = threading.RLock()
 
     @staticmethod
-    def _validate_capabilities(node_id, capabilities):
+    def _validate_capabilities(node_id, capabilities, allow_unavailable=False):
         if not isinstance(capabilities, dict):
             raise MembershipError(
                 400,
@@ -55,21 +61,53 @@ class CoordinatorMembership:
                 "Capabilities node_id does not match the registered node",
             )
 
-        tasks = capabilities.get("tasks", [])
+        # WorkerMembership deliberately sends this small fail-closed sentinel
+        # when its live capability provider raises. It is accepted only on a
+        # session-aware heartbeat, never as a registration manifest. Do not
+        # let this exception weaken validation of partial M3 documents.
+        has_m3_marker = any(
+            field in capabilities
+            for field in (
+                "capability_contract_version",
+                "manifest",
+                "runtime_profile",
+            )
+        )
         if (
-            not isinstance(tasks, list)
-            or not all(
-                isinstance(task, str) and bool(task.strip())
-                for task in tasks
-            )
+            allow_unavailable
+            and capabilities.get("capability_status") == "unavailable"
+            and not has_m3_marker
         ):
-            raise MembershipError(
-                400,
-                "INVALID_TASK_CAPABILITIES",
-                "capabilities.tasks must be a list of non-empty strings",
-            )
+            if capabilities.get("protocol_version") != PROTOCOL_VERSION:
+                raise MembershipError(
+                    400,
+                    "INVALID_CAPABILITIES",
+                    "Unavailable capability sentinel has an unsupported protocol_version",
+                )
+            tasks = capabilities.get("tasks")
+            if tasks != []:
+                raise MembershipError(
+                    400,
+                    "INVALID_TASK_CAPABILITIES",
+                    "Unavailable capability sentinel must withdraw all tasks",
+                )
+            return copy.deepcopy(capabilities), []
 
-        return copy.deepcopy(capabilities), list(tasks)
+        try:
+            validated = validate_capability_document(
+                capabilities,
+                expected_node_id=node_id,
+            )
+        except CapabilityValidationError as error:
+            message = str(error)
+            error_code = (
+                "INVALID_TASK_CAPABILITIES"
+                if message.startswith("tasks")
+                else "INVALID_CAPABILITIES"
+            )
+            raise MembershipError(400, error_code, message) from error
+
+        return validated, list(validated["tasks"])
 
     def _next_incarnation(self, node_id):
         number = self._incarnation_counters.get(node_id, 0) + 1
@@ -253,7 +291,11 @@ class CoordinatorMembership:
                         "MISSING_CAPABILITIES",
                         "Session-aware heartbeats must include current capabilities",
                     )
-                capabilities, tasks = self._validate_capabilities(node_id, capabilities)
+                capabilities, tasks = self._validate_capabilities(
+                    node_id,
+                    capabilities,
+                    allow_unavailable=True,
+                )
                 node["capabilities"] = capabilities
                 node["tasks"] = tasks
                 node["capabilities_sampled_at"] = now_epoch

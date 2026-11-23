@@ -14,6 +14,10 @@ class CoordinatorMembershipTests(unittest.TestCase):
             "protocol_version": "1.0",
             "node_id": "android-ocr-01",
             "tasks": ["ocr", "summarize"],
+            "engines": {
+                "ocr": {"runtime": "Tesseract"},
+                "summarize": {"runtime": "llama.cpp"},
+            },
         }
 
     def register(self, session_id="session-a", now=100.0):
@@ -36,6 +40,54 @@ class CoordinatorMembershipTests(unittest.TestCase):
             now_epoch=now,
             now_monotonic=1001.0,
         )
+
+
+    def m3_capabilities(self, tasks=None, ocr_available=True):
+        if tasks is None:
+            tasks = ["ocr"] if ocr_available else []
+        return {
+            "protocol_version": "1.0",
+            "capability_contract_version": "1.0",
+            "node_id": "android-ocr-01",
+            "tasks": list(tasks),
+            "engines": {
+                "ocr": {
+                    "runtime": "Tesseract",
+                    "input_type": "image",
+                    "output_type": "text",
+                }
+            },
+            "manifest": {
+                "schema_version": "1.0",
+                "executors": {
+                    "ocr": {
+                        "executor_id": "meshbrain.ocr.tesseract",
+                        "version": "1.0",
+                        "transport": "multipart/form-data",
+                        "input": {"type": "image"},
+                        "output": {"type": "text"},
+                        "runtime": {"name": "Tesseract", "version": None},
+                    }
+                },
+                "models": {},
+                "hardware": {"gpu": {"status": "unknown", "devices": []}},
+            },
+            "runtime_profile": {
+                "schema_version": "1.0",
+                "sampled_at": 100.0,
+                "executors": {
+                    "ocr": {
+                        "available": bool(ocr_available),
+                        "status": "ready" if ocr_available else "unavailable",
+                        "sampled_at": 100.0,
+                        "reason": None if ocr_available else "Tesseract unavailable",
+                    }
+                },
+                "models": {},
+                "resources": {},
+                "network": {},
+            },
+        }
 
     def status(self, now_epoch=101.0, now_monotonic=1001.0):
         return self.registry.snapshot(
@@ -99,6 +151,7 @@ class CoordinatorMembershipTests(unittest.TestCase):
             "protocol_version": "1.0",
             "node_id": "android-ocr-01",
             "tasks": ["ocr"],
+            "engines": {"ocr": {"runtime": "Tesseract"}},
             "llm_available": False,
         }
         self.heartbeat(
@@ -157,6 +210,192 @@ class CoordinatorMembershipTests(unittest.TestCase):
                 metrics={},
             )
         self.assertEqual(context.exception.status_code, 409)
+
+
+    def test_m3_registration_accepts_and_retains_typed_contract(self):
+        capabilities = self.m3_capabilities()
+        registered = self.registry.register_node(
+            "android-ocr-01",
+            "http://192.0.2.10:5000",
+            capabilities,
+            session_id="session-m3",
+            now_epoch=100.0,
+            now_monotonic=1000.0,
+        )
+        self.assertEqual(registered["tasks"], ["ocr"])
+        node = self.registry.snapshot()["nodes"][0]
+        self.assertEqual(node["capabilities"]["capability_contract_version"], "1.0")
+        self.assertIn("manifest", node["capabilities"])
+        self.assertIn("runtime_profile", node["capabilities"])
+
+    def test_m2_legacy_document_is_still_accepted(self):
+        legacy = {
+            "protocol_version": "1.0",
+            "node_id": "android-ocr-01",
+            "tasks": ["ocr"],
+            "engines": {"ocr": {"runtime": "Tesseract"}},
+        }
+        registered = self.registry.register_node(
+            "android-ocr-01",
+            "http://192.0.2.10:5000",
+            legacy,
+            session_id="session-legacy",
+        )
+        self.assertEqual(registered["tasks"], ["ocr"])
+        self.assertNotIn("manifest", self.registry.snapshot()["nodes"][0]["capabilities"])
+
+    def test_partial_m3_registration_is_rejected_without_membership_mutation(self):
+        invalid = self.m3_capabilities()
+        del invalid["runtime_profile"]
+        with self.assertRaises(MembershipError) as context:
+            self.registry.register_node(
+                "android-ocr-01",
+                "http://192.0.2.10:5000",
+                invalid,
+                session_id="session-invalid",
+            )
+        self.assertEqual(context.exception.error_code, "INVALID_CAPABILITIES")
+        self.assertEqual(self.registry.snapshot()["node_count"], 0)
+
+    def test_malformed_m3_manifest_is_rejected(self):
+        invalid = self.m3_capabilities()
+        invalid["manifest"]["executors"]["ocr"]["transport"] = "grpc"
+        with self.assertRaises(MembershipError) as context:
+            self.registry.register_node(
+                "android-ocr-01",
+                "http://192.0.2.10:5000",
+                invalid,
+                session_id="session-invalid",
+            )
+        self.assertEqual(context.exception.error_code, "INVALID_CAPABILITIES")
+        self.assertEqual(self.registry.snapshot()["node_count"], 0)
+
+    def test_m3_heartbeat_updates_runtime_profile_and_available_tasks(self):
+        initial = self.m3_capabilities()
+        registered = self.registry.register_node(
+            "android-ocr-01",
+            "http://192.0.2.10:5000",
+            initial,
+            session_id="session-m3",
+            now_epoch=100.0,
+            now_monotonic=1000.0,
+        )
+        unavailable = self.m3_capabilities(tasks=[], ocr_available=False)
+        self.registry.heartbeat(
+            node_id="android-ocr-01",
+            metrics={"metrics_sampled_at": 101.0},
+            session_id="session-m3",
+            incarnation=registered["incarnation"],
+            capabilities=unavailable,
+            now_epoch=101.0,
+            now_monotonic=1001.0,
+        )
+        node = self.registry.snapshot()["nodes"][0]
+        self.assertEqual(node["tasks"], [])
+        self.assertIn("ocr", node["capabilities"]["manifest"]["executors"])
+        self.assertFalse(
+            node["capabilities"]["runtime_profile"]["executors"]["ocr"]["available"]
+        )
+
+    def test_invalid_m3_heartbeat_does_not_partially_update_node(self):
+        initial = self.m3_capabilities()
+        registered = self.registry.register_node(
+            "android-ocr-01",
+            "http://192.0.2.10:5000",
+            initial,
+            session_id="session-m3",
+            now_epoch=100.0,
+            now_monotonic=1000.0,
+        )
+        self.registry.heartbeat(
+            node_id="android-ocr-01",
+            metrics={"cpu_percent": 17, "metrics_sampled_at": 101.0},
+            session_id="session-m3",
+            incarnation=registered["incarnation"],
+            capabilities=initial,
+            now_epoch=101.0,
+            now_monotonic=1001.0,
+        )
+        before = self.registry.snapshot(now_epoch=103.0, now_monotonic=1003.0)["nodes"][0]
+
+        invalid = self.m3_capabilities()
+        invalid["runtime_profile"]["executors"]["ocr"]["available"] = False
+        with self.assertRaises(MembershipError):
+            self.registry.heartbeat(
+                node_id="android-ocr-01",
+                metrics={"cpu_percent": 99, "metrics_sampled_at": 103.0},
+                session_id="session-m3",
+                incarnation=registered["incarnation"],
+                capabilities=invalid,
+                now_epoch=103.0,
+                now_monotonic=1003.0,
+            )
+
+        after = self.registry.snapshot(now_epoch=103.0, now_monotonic=1003.0)["nodes"][0]
+        self.assertEqual(after["capabilities"], before["capabilities"])
+        self.assertEqual(after["metrics"], before["metrics"])
+        self.assertEqual(after["last_seen_seconds_ago"], before["last_seen_seconds_ago"])
+
+    def test_unavailable_capability_sentinel_withdraws_tasks_on_heartbeat(self):
+        registered = self.register()
+        sentinel = {
+            "protocol_version": "1.0",
+            "node_id": "android-ocr-01",
+            "tasks": [],
+            "capability_status": "unavailable",
+        }
+        self.registry.heartbeat(
+            node_id="android-ocr-01",
+            metrics={"metrics_sampled_at": 101.0},
+            session_id="session-a",
+            incarnation=registered["incarnation"],
+            capabilities=sentinel,
+            now_epoch=101.0,
+            now_monotonic=1001.0,
+        )
+        node = self.registry.snapshot()["nodes"][0]
+        self.assertEqual(node["tasks"], [])
+        self.assertEqual(node["capabilities"]["capability_status"], "unavailable")
+
+    def test_unavailable_capability_sentinel_is_not_accepted_at_registration(self):
+        sentinel = {
+            "protocol_version": "1.0",
+            "node_id": "android-ocr-01",
+            "tasks": [],
+            "capability_status": "unavailable",
+        }
+        with self.assertRaises(MembershipError):
+            self.registry.register_node(
+                "android-ocr-01",
+                "http://192.0.2.10:5000",
+                sentinel,
+                session_id="session-invalid",
+            )
+        self.assertEqual(self.registry.snapshot()["node_count"], 0)
+
+
+    def test_partial_m3_marker_is_not_treated_as_unavailable_sentinel(self):
+        registered = self.register()
+        partial = {
+            "protocol_version": "1.0",
+            "node_id": "android-ocr-01",
+            "tasks": [],
+            "capability_status": "unavailable",
+            "manifest": {},
+        }
+        with self.assertRaises(MembershipError) as context:
+            self.registry.heartbeat(
+                node_id="android-ocr-01",
+                metrics={"metrics_sampled_at": 102.0},
+                session_id="session-a",
+                incarnation=registered["incarnation"],
+                capabilities=partial,
+                now_epoch=102.0,
+                now_monotonic=1002.0,
+            )
+        self.assertEqual(context.exception.error_code, "INVALID_CAPABILITIES")
+        node = self.registry.snapshot(now_epoch=102.0, now_monotonic=1002.0)["nodes"][0]
+        self.assertEqual(node["tasks"], ["ocr", "summarize"])
 
 
 if __name__ == "__main__":
