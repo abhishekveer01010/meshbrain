@@ -405,6 +405,12 @@ def discover_worker(task_type, policy, resolved_input=None):
     )
 
 
+class WorkerHTTPError(RuntimeError):
+    def __init__(self, status_code, message):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 def validate_worker_response(
     response,
     workflow_id,
@@ -421,7 +427,8 @@ def validate_worker_response(
 
     if not response.ok:
         error = result.get("error", result) if isinstance(result, dict) else result
-        raise RuntimeError(
+        raise WorkerHTTPError(
+            response.status_code,
             f"Worker returned HTTP {response.status_code}: {error}"
         )
 
@@ -457,10 +464,13 @@ def execute_remote_task(
     worker,
     workflow_id,
     task,
-    resolved_input
+    resolved_input,
+    attempt_id=None,
+    logical_task_id=None,
+    attempt_no=None
 ):
     task_type = task["type"]
-    task_id = create_id(task["id"])
+    task_id = attempt_id or create_id(task["id"])
 
     envelope = {
         "protocol_version": PROTOCOL_VERSION,
@@ -470,6 +480,10 @@ def execute_remote_task(
         "input": {},
         "parameters": task.get("parameters", {})
     }
+    if logical_task_id is not None:
+        envelope["logical_task_id"] = logical_task_id
+    if attempt_no is not None:
+        envelope["attempt_no"] = attempt_no
 
     worker_url = worker["base_url"].rstrip("/") + "/execute"
 
@@ -1193,6 +1207,17 @@ def main():
     )
 
     parser.add_argument(
+        "--resilient",
+        action="store_true",
+        help="Use the opt-in SQLite-backed resilient workflow path."
+    )
+
+    parser.add_argument(
+        "--resume",
+        help="Resume an existing resilient workflow by workflow ID."
+    )
+
+    parser.add_argument(
         "--benchmark-ocr",
         action="store_true",
         help="Run the same OCR image on every online OCR-capable worker."
@@ -1220,12 +1245,17 @@ def main():
         image_path = project_path / image_path
 
     if args.benchmark_ocr:
+        if args.resilient or args.resume:
+            parser.error("--benchmark-ocr cannot be combined with --resilient or --resume.")
         run_ocr_benchmark(
             image_path,
             trials_per_worker=args.trials,
             warmup_per_worker=args.warmup
         )
         return
+
+    if args.resume and not args.resilient:
+        parser.error("--resume requires --resilient.")
 
     workflow_path = Path(args.workflow)
     if not workflow_path.is_absolute():
@@ -1235,11 +1265,30 @@ def main():
         "image": str(image_path.resolve())
     }
 
-    run_workflow(
-        workflow_path,
-        supplied_inputs,
-        scheduler_policy=args.scheduler
-    )
+    if args.resilient:
+        from meshbrain_resilience import run_resilient_workflow
+
+        run_resilient_workflow(
+            workflow_path=workflow_path,
+            supplied_inputs=supplied_inputs,
+            scheduler_policy=args.scheduler,
+            project_directory=project_path,
+            resilience_config=CONFIG.get("resilience", {}),
+            resume_workflow_id=args.resume,
+            load_workflow_fn=load_workflow,
+            validate_workflow_inputs_fn=validate_workflow_inputs,
+            discover_workers_fn=discover_workers,
+            select_worker_fn=select_worker,
+            execute_remote_task_fn=execute_remote_task,
+            sha256_file=sha256_file,
+            save_run_record_fn=save_run_record,
+        )
+    else:
+        run_workflow(
+            workflow_path,
+            supplied_inputs,
+            scheduler_policy=args.scheduler
+        )
 
 
 if __name__ == "__main__":

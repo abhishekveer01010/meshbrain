@@ -1,0 +1,32 @@
+{
+    "workflow_name": "lease_expiry_ocr_test",
+    "workflow_version": "1.0",
+    "description": "Controlled OCR workflow for testing M1 lease expiration and reassignment.",
+    "inputs": {
+        "image": {
+            "required": true,
+            "type": "file"
+        }
+    },
+    "tasks": [
+        {
+            "id": "extract_text",
+            "type": "ocr",
+            "depends_on": [],
+            "input": {
+                "image": {
+                    "$ref": "workflow.inputs.image"
+                }
+            },
+            "parameters": {
+                "language": "eng",
+                "page_segmentation_mode": 6
+            }
+        }
+    ],
+    "output": {
+        "text": {
+            "$ref": "tasks.extract_text.output.text"
+        }
+    }
+}
