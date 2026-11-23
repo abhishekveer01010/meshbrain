@@ -1,0 +1,280 @@
+import importlib.util
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import requests
+import psutil
+
+
+class _FakeFlaskApp:
+    def __init__(self):
+        self.config = {}
+
+    def _decorator(self, *args, **kwargs):
+        def decorate(function):
+            return function
+        return decorate
+
+    get = _decorator
+    post = _decorator
+    errorhandler = _decorator
+
+    def run(self, *args, **kwargs):
+        raise AssertionError("The test must not start the Flask development server.")
+
+
+class _FakeResponse:
+    def __init__(self, payload=None, error=None):
+        self.payload = payload
+        self.error = error
+
+    def raise_for_status(self):
+        if self.error is not None:
+            raise self.error
+
+    def json(self):
+        return self.payload
+
+
+def _load_worker_module():
+    source_path = Path(__file__).resolve().parents[1] / "windows_worker.py"
+    if not source_path.is_file():
+        raise RuntimeError(f"Windows worker source not found: {source_path}")
+
+    temp_dir = tempfile.TemporaryDirectory(prefix="meshbrain-worker-test-")
+    tesseract_path = Path(temp_dir.name) / "tesseract.exe"
+    tesseract_path.write_bytes(b"test executable placeholder")
+
+    config = {
+        "worker": {"node_id": "windows-m3-test", "port": 5002},
+        "cluster": {"api_token": "test-token"},
+        "llm": {
+            "base_url": "http://127.0.0.1:11434",
+            "model": "qwen2.5:1.5b-instruct",
+        },
+        "ocr": {
+            "executable": "tesseract",
+            "language": "eng",
+            "page_segmentation_mode": 6,
+            "max_image_size_mb": 8,
+            "timeout_seconds": 60,
+        },
+    }
+
+    config_module = types.ModuleType("meshbrain_config")
+    config_module.load_config = lambda: config
+
+    membership_module = types.ModuleType("meshbrain_membership")
+    membership_module.WorkerMembership = type("WorkerMembership", (), {})
+
+    flask_module = types.ModuleType("flask")
+    flask_module.Flask = lambda name: _FakeFlaskApp()
+    flask_module.request = types.SimpleNamespace(
+        is_json=False,
+        mimetype=None,
+        headers={},
+        files={},
+        form={},
+    )
+    flask_module.jsonify = lambda value: value
+
+    module_name = "_meshbrain_windows_worker_m3_test"
+    spec = importlib.util.spec_from_file_location(module_name, source_path)
+    module = importlib.util.module_from_spec(spec)
+
+    injected_modules = {
+        "meshbrain_config": config_module,
+        "meshbrain_membership": membership_module,
+        "flask": flask_module,
+        "psutil": psutil,
+    }
+    with mock.patch.dict(sys.modules, injected_modules):
+        with mock.patch("shutil.which", return_value=str(tesseract_path)):
+            spec.loader.exec_module(module)
+
+    module._test_temp_dir = temp_dir
+    return module
+
+
+class WindowsWorkerM3CapabilityTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.worker = _load_worker_module()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.worker._test_temp_dir.cleanup()
+
+    def setUp(self):
+        with self.worker._OLLAMA_RUNTIME_LOCK:
+            self.worker._OLLAMA_RUNTIME_CACHE["sampled_at_monotonic"] = 0.0
+            self.worker._OLLAMA_RUNTIME_CACHE["state"] = None
+        with self.worker._RESOURCE_METRICS_LOCK:
+            self.worker._RESOURCE_METRICS_CACHE.clear()
+
+    def _mock_ollama(self, installed=True, loaded=None, tags_error=None, ps_error=None):
+        model = self.worker.MODEL_NAME
+        models = [{"name": model, "model": model}] if installed else []
+        calls = []
+
+        def fake_get(url, timeout):
+            calls.append((url, timeout))
+            if url.endswith("/api/tags"):
+                if tags_error is not None:
+                    raise tags_error
+                return _FakeResponse({"models": models})
+            if url.endswith("/api/ps"):
+                if ps_error is not None:
+                    raise ps_error
+                loaded_models = (
+                    [{"name": model, "model": model}] if loaded else []
+                )
+                return _FakeResponse({"models": loaded_models})
+            raise AssertionError(f"Unexpected Ollama endpoint: {url}")
+
+        return mock.patch.object(self.worker.requests, "get", side_effect=fake_get), calls
+
+    def test_capability_document_uses_m3_contract_and_preserves_legacy_fields(self):
+        patcher, calls = self._mock_ollama(installed=True, ps_error=requests.ConnectionError())
+        with patcher:
+            document = self.worker.build_capabilities()
+
+        from meshbrain_capabilities import validate_capability_document
+
+        validated = validate_capability_document(
+            document,
+            expected_node_id="windows-m3-test",
+            require_m3=True,
+        )
+
+        self.assertEqual(validated["protocol_version"], "1.0")
+        self.assertEqual(validated["node_id"], "windows-m3-test")
+        self.assertIn("ocr", validated["engines"])
+        self.assertIn("summarize", validated["engines"])
+        self.assertEqual(set(validated["tasks"]), {"ocr", "summarize"})
+        self.assertEqual(
+            set(validated["manifest"]["executors"]),
+            {"ocr", "summarize"},
+        )
+        model_state = validated["runtime_profile"]["models"]["summary_model"]
+        self.assertTrue(model_state["available"])
+        self.assertIsNone(model_state["loaded"])
+        self.assertIsNone(model_state["warm"])
+        self.assertEqual(len(calls), 2)
+        self.assertIs(
+            self.worker.EXECUTORS["summarize"],
+            self.worker.execute_summarization,
+        )
+
+    def test_missing_ollama_model_withdraws_dynamic_task_but_keeps_static_manifest(self):
+        patcher, _ = self._mock_ollama(installed=False)
+        with patcher:
+            document = self.worker.build_capabilities()
+
+        self.assertEqual(document["tasks"], ["ocr"])
+        self.assertIn("summarize", document["manifest"]["executors"])
+        model_state = document["runtime_profile"]["models"]["summary_model"]
+        self.assertFalse(model_state["available"])
+        self.assertEqual(model_state["reason"], "configured_model_not_installed")
+
+    def test_loaded_model_is_reported_without_claiming_warm_state(self):
+        patcher, _ = self._mock_ollama(installed=True, loaded=True)
+        with patcher:
+            document = self.worker.build_capabilities()
+
+        model_state = document["runtime_profile"]["models"]["summary_model"]
+        self.assertTrue(model_state["available"])
+        self.assertTrue(model_state["loaded"])
+        self.assertIsNone(model_state["warm"])
+
+    def test_model_not_loaded_is_distinguished_from_model_not_available(self):
+        patcher, _ = self._mock_ollama(installed=True, loaded=False)
+        with patcher:
+            document = self.worker.build_capabilities()
+
+        model_state = document["runtime_profile"]["models"]["summary_model"]
+        self.assertTrue(model_state["available"])
+        self.assertFalse(model_state["loaded"])
+        self.assertIsNone(model_state["warm"])
+        self.assertIn("summarize", document["tasks"])
+
+    def test_unreachable_ollama_withdraws_summarization(self):
+        patcher, _ = self._mock_ollama(
+            tags_error=requests.ConnectionError("offline")
+        )
+        with patcher:
+            document = self.worker.build_capabilities()
+
+        self.assertEqual(document["tasks"], ["ocr"])
+        model_state = document["runtime_profile"]["models"]["summary_model"]
+        self.assertFalse(model_state["available"])
+        self.assertEqual(model_state["reason"], "ollama_unreachable")
+        self.assertIsNone(model_state["loaded"])
+
+    def test_ollama_probe_is_cached_between_heartbeats(self):
+        patcher, calls = self._mock_ollama(installed=True, loaded=True)
+        with patcher:
+            first = self.worker.build_capabilities()
+            second = self.worker.build_capabilities()
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            first["runtime_profile"]["models"]["summary_model"]["sampled_at"],
+            second["runtime_profile"]["models"]["summary_model"]["sampled_at"],
+        )
+
+    def test_invalid_resource_measurements_remain_null_not_zero(self):
+        sampled_at = 1_800_000_000.0
+        with self.worker._RESOURCE_METRICS_LOCK:
+            self.worker._RESOURCE_METRICS_CACHE.update({
+                "cpu_utilization_percent": None,
+                "cpu_measurement_valid": False,
+                "cpu_measurement_source": "psutil_interval",
+                "cpu_sampled_at": sampled_at,
+            })
+
+        measurements = self.worker._build_runtime_resource_measurements()
+        cpu = measurements["cpu_utilization_percent"]
+        self.assertIsNone(cpu["value"])
+        self.assertFalse(cpu["valid"])
+        self.assertEqual(cpu["sampled_at"], sampled_at)
+
+    def test_execute_route_dispatches_through_registry(self):
+        task = {
+            "protocol_version": "1.0",
+            "workflow_id": "workflow-test",
+            "task_id": "task-test",
+            "task_type": "ocr",
+            "input": {},
+            "parameters": {},
+        }
+        self.worker.request.is_json = True
+        self.worker.request.headers = {"X-MeshBrain-Token": "test-token"}
+        self.worker.request.get_json = lambda silent=True: task
+
+        with mock.patch.object(
+            self.worker.EXECUTOR_REGISTRY,
+            "dispatch",
+            return_value={"dispatch": "ok"},
+        ) as dispatch:
+            response = self.worker.execute()
+
+        self.assertEqual(response, {"dispatch": "ok"})
+        dispatch.assert_called_once_with("ocr", task)
+
+    def test_executor_registry_is_the_dispatch_source_and_legacy_mapping_is_preserved(self):
+        self.assertEqual(
+            self.worker.EXECUTOR_REGISTRY.task_types(),
+            ["ocr", "summarize"],
+        )
+        self.assertTrue(self.worker.EXECUTOR_REGISTRY.supports("ocr"))
+        self.assertTrue(self.worker.EXECUTOR_REGISTRY.supports("summarize"))
+        self.assertEqual(set(self.worker.EXECUTORS), {"ocr", "summarize"})
+
+
+if __name__ == "__main__":
+    unittest.main()

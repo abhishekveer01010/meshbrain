@@ -4,9 +4,11 @@ import re
 import json
 import time
 import shutil
+import platform
 import threading
 import subprocess
 import tempfile
+import copy
 import requests
 import psutil
 
@@ -14,6 +16,14 @@ from flask import Flask, request, jsonify
 
 from meshbrain_config import load_config
 from meshbrain_membership import WorkerMembership
+from meshbrain_capabilities import (
+    CAPABILITY_CONTRACT_VERSION,
+    RUNTIME_PROFILE_SCHEMA_VERSION,
+    derive_available_tasks,
+    make_measurement,
+    validate_capability_document,
+)
+from meshbrain_executor_registry import ExecutorRegistry, ExecutorSpec
 
 
 app = Flask(__name__)
@@ -59,6 +69,19 @@ BATTERY_REFRESH_INTERVAL = 60
 app.config["MAX_CONTENT_LENGTH"] = MAX_IMAGE_SIZE + 65536
 
 task_lock = threading.BoundedSemaphore(MAX_CONCURRENT_TASKS)
+
+SUMMARY_MODEL_ID = "summary_model"
+OLLAMA_CAPABILITY_REFRESH_INTERVAL = 10.0
+OLLAMA_PROBE_TIMEOUT = (1.0, 2.0)
+
+_OLLAMA_RUNTIME_CACHE = {
+    "sampled_at_monotonic": 0.0,
+    "state": None,
+}
+_OLLAMA_RUNTIME_LOCK = threading.Lock()
+
+_RESOURCE_METRICS_CACHE = {}
+_RESOURCE_METRICS_LOCK = threading.Lock()
 
 
 _BATTERY_CACHE = {
@@ -158,7 +181,210 @@ def read_system_metrics():
     }
 
     metrics.update(read_battery_metrics())
+
+    with _RESOURCE_METRICS_LOCK:
+        _RESOURCE_METRICS_CACHE.clear()
+        _RESOURCE_METRICS_CACHE.update(copy.deepcopy(metrics))
+
     return metrics
+
+
+def _ollama_model_name_matches(candidate):
+    if not isinstance(candidate, str) or not candidate.strip():
+        return False
+
+    configured_names = {MODEL_NAME}
+    if ":" not in MODEL_NAME:
+        configured_names.add(f"{MODEL_NAME}:latest")
+
+    return candidate.strip() in configured_names
+
+
+def _ollama_response_contains_model(payload):
+    if not isinstance(payload, dict):
+        return None
+
+    models = payload.get("models")
+    if not isinstance(models, list):
+        return None
+
+    for entry in models:
+        if not isinstance(entry, dict):
+            continue
+        if any(
+            _ollama_model_name_matches(entry.get(key))
+            for key in ("name", "model")
+        ):
+            return True
+
+    return False
+
+
+def _probe_ollama_runtime(force_refresh=False):
+    now_monotonic = time.monotonic()
+
+    with _OLLAMA_RUNTIME_LOCK:
+        cached_state = _OLLAMA_RUNTIME_CACHE.get("state")
+        cache_age = now_monotonic - _OLLAMA_RUNTIME_CACHE["sampled_at_monotonic"]
+
+        if (
+            not force_refresh
+            and isinstance(cached_state, dict)
+            and cache_age < OLLAMA_CAPABILITY_REFRESH_INTERVAL
+        ):
+            return copy.deepcopy(cached_state)
+
+        sampled_at = time.time()
+        state = {
+            "server_available": False,
+            "model_available": False,
+            "loaded": None,
+            "warm": None,
+            "sampled_at": sampled_at,
+            "reason": "ollama_unreachable",
+        }
+
+        try:
+            response = requests.get(
+                f"{OLLAMA_BASE_URL}/api/tags",
+                timeout=OLLAMA_PROBE_TIMEOUT,
+            )
+            response.raise_for_status()
+            state["server_available"] = True
+            tags_payload = response.json()
+            model_present = _ollama_response_contains_model(tags_payload)
+
+            if model_present is None:
+                state["reason"] = "invalid_model_catalog_response"
+            elif not model_present:
+                state["reason"] = "configured_model_not_installed"
+            else:
+                state["model_available"] = True
+                state["reason"] = None
+
+                try:
+                    loaded_response = requests.get(
+                        f"{OLLAMA_BASE_URL}/api/ps",
+                        timeout=OLLAMA_PROBE_TIMEOUT,
+                    )
+                    loaded_response.raise_for_status()
+                    loaded_payload = loaded_response.json()
+                    loaded_present = _ollama_response_contains_model(
+                        loaded_payload
+                    )
+                    if loaded_present is not None:
+                        state["loaded"] = loaded_present
+                except (requests.RequestException, ValueError, TypeError, AttributeError):
+                    state["loaded"] = None
+
+        except requests.RequestException:
+            state["reason"] = "ollama_unreachable"
+        except (ValueError, TypeError, AttributeError):
+            state["server_available"] = True
+            state["reason"] = "invalid_model_catalog_response"
+
+        state["sampled_at"] = time.time()
+        _OLLAMA_RUNTIME_CACHE["sampled_at_monotonic"] = time.monotonic()
+        _OLLAMA_RUNTIME_CACHE["state"] = copy.deepcopy(state)
+        return copy.deepcopy(state)
+
+
+def _read_hardware_manifest():
+    try:
+        architecture = platform.machine() or None
+    except (OSError, RuntimeError):
+        architecture = None
+
+    try:
+        logical_cores = psutil.cpu_count(logical=True)
+        if (
+            isinstance(logical_cores, bool)
+            or not isinstance(logical_cores, int)
+            or logical_cores <= 0
+        ):
+            logical_cores = None
+    except (OSError, psutil.Error, AttributeError):
+        logical_cores = None
+
+    try:
+        total_memory = psutil.virtual_memory().total
+        if (
+            isinstance(total_memory, bool)
+            or not isinstance(total_memory, (int, float))
+            or total_memory <= 0
+        ):
+            memory_total_mb = None
+        else:
+            memory_total_mb = round(total_memory / (1024 ** 2), 2)
+    except (OSError, psutil.Error, AttributeError, TypeError):
+        memory_total_mb = None
+
+    return {
+        "architecture": architecture,
+        "logical_cores": logical_cores,
+        "memory_total_mb": memory_total_mb,
+        "gpu": {"status": "unknown"},
+    }
+
+
+def _build_runtime_resource_measurements():
+    with _RESOURCE_METRICS_LOCK:
+        metrics = copy.deepcopy(_RESOURCE_METRICS_CACHE)
+
+    if not metrics:
+        return {}
+
+    measurements = {}
+
+    cpu_sampled_at = metrics.get("cpu_sampled_at")
+    if isinstance(cpu_sampled_at, (int, float)) and cpu_sampled_at > 0:
+        cpu_value = metrics.get("cpu_utilization_percent")
+        cpu_valid = (
+            metrics.get("cpu_measurement_valid") is True
+            and isinstance(cpu_value, (int, float))
+            and not isinstance(cpu_value, bool)
+        )
+        measurements["cpu_utilization_percent"] = make_measurement(
+            value=cpu_value if cpu_valid else None,
+            unit="percent",
+            source=metrics.get("cpu_measurement_source") or "psutil_interval",
+            sampled_at=cpu_sampled_at,
+            valid=cpu_valid,
+        )
+
+    memory_sampled_at = metrics.get("memory_sampled_at")
+    if isinstance(memory_sampled_at, (int, float)) and memory_sampled_at > 0:
+        memory_value = metrics.get("memory_available_mb")
+        memory_valid = (
+            metrics.get("memory_measurement_valid") is True
+            and isinstance(memory_value, (int, float))
+            and not isinstance(memory_value, bool)
+        )
+        measurements["memory_available_mb"] = make_measurement(
+            value=memory_value if memory_valid else None,
+            unit="MB",
+            source=metrics.get("memory_measurement_source") or "psutil_virtual_memory",
+            sampled_at=memory_sampled_at,
+            valid=memory_valid,
+        )
+
+    battery_sampled_at = metrics.get("battery_sampled_at")
+    if isinstance(battery_sampled_at, (int, float)) and battery_sampled_at > 0:
+        battery_value = metrics.get("battery_percent")
+        battery_valid = (
+            metrics.get("battery_measurement_valid") is True
+            and isinstance(battery_value, (int, float))
+            and not isinstance(battery_value, bool)
+        )
+        measurements["battery_percent"] = make_measurement(
+            value=battery_value if battery_valid else None,
+            unit="percent",
+            source="psutil_sensors_battery",
+            sampled_at=battery_sampled_at,
+            valid=battery_valid,
+        )
+
+    return measurements
 
 
 def read_process_cpu_seconds(process):
@@ -688,9 +914,48 @@ def execute_summarization(task):
     })
 
 
+EXECUTOR_REGISTRY = ExecutorRegistry()
+
+EXECUTOR_REGISTRY.register(ExecutorSpec(
+    task_type="ocr",
+    executor_id="tesseract_ocr",
+    version="1.0.0",
+    transport="multipart/form-data",
+    input_contract={"type": "image", "formats": sorted(ALLOWED_EXTENSIONS)},
+    output_contract={"type": "text"},
+    runtime={
+        "name": "Tesseract",
+        "executable": TESSERACT_PATH,
+        "languages": [OCR_LANGUAGE],
+    },
+    handler=execute_ocr,
+    resource_requirements={
+        "memory_min_mb": None,
+        "logical_cores_min": None,
+        "gpu_required": None,
+    },
+))
+
+EXECUTOR_REGISTRY.register(ExecutorSpec(
+    task_type="summarize",
+    executor_id="ollama_summarizer",
+    version="1.0.0",
+    transport="application/json",
+    input_contract={"type": "text"},
+    output_contract={"type": "summary"},
+    runtime={"name": "Ollama", "model_id": SUMMARY_MODEL_ID},
+    handler=execute_summarization,
+    resource_requirements={
+        "memory_min_mb": None,
+        "logical_cores_min": None,
+        "gpu_required": None,
+    },
+))
+
+# Retain the legacy mapping for code that imports EXECUTORS directly.
 EXECUTORS = {
-    "ocr": execute_ocr,
-    "summarize": execute_summarization
+    task_type: EXECUTOR_REGISTRY.get(task_type).handler
+    for task_type in EXECUTOR_REGISTRY.task_types()
 }
 
 
@@ -703,10 +968,57 @@ def health():
 
 
 def build_capabilities():
-    return {
+    sampled_at = time.time()
+    ollama_state = _probe_ollama_runtime()
+    ocr_available = bool(TESSERACT_PATH and os.path.isfile(TESSERACT_PATH))
+
+    manifest = EXECUTOR_REGISTRY.build_manifest(
+        models={
+            SUMMARY_MODEL_ID: {
+                "runtime": "Ollama",
+                "name": MODEL_NAME,
+                "memory_required_mb": None,
+            }
+        },
+        hardware=_read_hardware_manifest(),
+    )
+
+    runtime_profile = {
+        "schema_version": RUNTIME_PROFILE_SCHEMA_VERSION,
+        "sampled_at": sampled_at,
+        "executors": {
+            "ocr": {
+                "available": ocr_available,
+                "status": "ready" if ocr_available else "unavailable",
+                "sampled_at": sampled_at,
+                "reason": None if ocr_available else "tesseract_executable_missing",
+            },
+            "summarize": {
+                "available": ollama_state["model_available"],
+                "status": (
+                    "ready" if ollama_state["model_available"] else "unavailable"
+                ),
+                "sampled_at": ollama_state["sampled_at"],
+                "reason": ollama_state["reason"],
+            },
+        },
+        "models": {
+            SUMMARY_MODEL_ID: {
+                "available": ollama_state["model_available"],
+                "loaded": ollama_state["loaded"],
+                "warm": None,
+                "sampled_at": ollama_state["sampled_at"],
+                "reason": ollama_state["reason"],
+            }
+        },
+        "resources": _build_runtime_resource_measurements(),
+    }
+
+    document = {
         "protocol_version": "1.0",
+        "capability_contract_version": CAPABILITY_CONTRACT_VERSION,
         "node_id": NODE_ID,
-        "tasks": list(EXECUTORS.keys()),
+        "tasks": derive_available_tasks(manifest, runtime_profile),
         "engines": {
             "ocr": {
                 "runtime": "Tesseract",
@@ -722,8 +1034,16 @@ def build_capabilities():
                 "output_type": "summary"
             }
         },
-        "max_concurrent_tasks": MAX_CONCURRENT_TASKS
+        "max_concurrent_tasks": MAX_CONCURRENT_TASKS,
+        "manifest": manifest,
+        "runtime_profile": runtime_profile,
     }
+
+    return validate_capability_document(
+        document,
+        expected_node_id=NODE_ID,
+        require_m3=True,
+    )
 
 
 @app.get("/capabilities")
@@ -786,11 +1106,11 @@ def execute():
 
     task_type = task.get("task_type")
 
-    if task_type not in EXECUTORS:
+    if not EXECUTOR_REGISTRY.supports(task_type):
         return error_response(
             task,
             "UNSUPPORTED_TASK",
-            f"Supported tasks: {list(EXECUTORS.keys())}",
+            f"Supported tasks: {EXECUTOR_REGISTRY.task_types()}",
             400
         )
 
@@ -803,7 +1123,7 @@ def execute():
         )
 
     try:
-        return EXECUTORS[task_type](task)
+        return EXECUTOR_REGISTRY.dispatch(task_type, task)
 
     finally:
         task_lock.release()
