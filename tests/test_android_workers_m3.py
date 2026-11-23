@@ -33,6 +33,17 @@ class _FakeResponse:
         self.status_code = status_code
 
 
+class _FakeLLMResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self.payload
+
+
 def _load_worker_module(source_path, node_id, with_llm):
     source_path = Path(source_path)
     if not source_path.is_file():
@@ -226,6 +237,80 @@ class AndroidWorkersM3Tests(unittest.TestCase):
             self.oneplus.EXECUTOR_REGISTRY.get("summarize").transport,
             "application/json",
         )
+
+    def _oneplus_summary_task(self, parameters=None):
+        return {
+            "protocol_version": "1.0",
+            "workflow_id": "workflow-adapter-test",
+            "task_id": "summary-adapter-test",
+            "task_type": "summarize",
+            "input": {"text": "A short source passage."},
+            "parameters": {} if parameters is None else parameters,
+        }
+
+    def _llama_summary_response(self):
+        return _FakeLLMResponse({
+            "choices": [{
+                "message": {"content": "- A short summary."},
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 8},
+            "timings": {"cache_n": 0, "prompt_n": 10, "prompt_ms": 20.0, "predicted_ms": 30.0},
+        })
+
+    def test_oneplus_summarization_defaults_preserve_existing_request(self):
+        task = self._oneplus_summary_task()
+        with mock.patch.object(self.oneplus, "is_llm_server_healthy", return_value=True), \
+             mock.patch.object(
+                 self.oneplus.requests,
+                 "post",
+                 return_value=self._llama_summary_response(),
+             ) as post:
+            result = self.oneplus.execute_summarization_task(task)
+
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["max_tokens"], 128)
+        self.assertEqual(payload["temperature"], 0.2)
+        self.assertNotIn("seed", payload)
+        self.assertNotIn("cache_prompt", payload)
+        self.assertEqual(result["metrics"]["finish_reason"], "stop")
+
+    def test_oneplus_summarization_forwards_seed_and_cache_prompt(self):
+        task = self._oneplus_summary_task({
+            "max_tokens": 128,
+            "temperature": 0.2,
+            "seed": 42,
+            "cache_prompt": False,
+        })
+        with mock.patch.object(self.oneplus, "is_llm_server_healthy", return_value=True), \
+             mock.patch.object(
+                 self.oneplus.requests,
+                 "post",
+                 return_value=self._llama_summary_response(),
+             ) as post:
+            result = self.oneplus.execute_summarization_task(task)
+
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["seed"], 42)
+        self.assertIs(payload["cache_prompt"], False)
+        self.assertEqual(result["metrics"]["finish_reason"], "stop")
+
+    def test_oneplus_summarization_rejects_invalid_seed_and_cache_prompt(self):
+        invalid_parameters = [
+            {"seed": True},
+            {"seed": "42"},
+            {"temperature": float("nan")},
+            {"cache_prompt": 0},
+            {"cache_prompt": "false"},
+        ]
+        for parameters in invalid_parameters:
+            with self.subTest(parameters=parameters):
+                task = self._oneplus_summary_task(parameters)
+                with mock.patch.object(self.oneplus.requests, "post") as post:
+                    result = self.oneplus.execute_summarization_task(task)
+                self.assertEqual(result[0]["error"]["code"], "INVALID_PARAMETERS")
+                self.assertEqual(result[1], 400)
+                post.assert_not_called()
 
     def test_oneplus_json_route_dispatches_summarization_through_registry(self):
         task = {

@@ -243,6 +243,90 @@ class WindowsWorkerM3CapabilityTests(unittest.TestCase):
         self.assertFalse(cpu["valid"])
         self.assertEqual(cpu["sampled_at"], sampled_at)
 
+    def _summary_task(self, parameters=None):
+        self.worker.request.is_json = True
+        return {
+            "protocol_version": "1.0",
+            "workflow_id": "workflow-adapter-test",
+            "task_id": "summary-adapter-test",
+            "task_type": "summarize",
+            "input": {"text": "A short source passage."},
+            "parameters": {} if parameters is None else parameters,
+        }
+
+    def _ollama_summary_response(self, done_reason="stop"):
+        return _FakeResponse({
+            "response": "- A short summary.",
+            "done_reason": done_reason,
+            "total_duration": 1_000_000,
+            "load_duration": 100_000,
+            "prompt_eval_duration": 200_000,
+            "eval_duration": 300_000,
+            "prompt_eval_count": 12,
+            "eval_count": 8,
+        })
+
+    def test_summarization_defaults_preserve_existing_ollama_request(self):
+        task = self._summary_task()
+        with mock.patch.object(
+            self.worker.requests,
+            "post",
+            return_value=self._ollama_summary_response("stop"),
+        ) as post:
+            result = self.worker.execute_summarization(task)
+
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["options"], {"temperature": 0.2})
+        self.assertNotIn("keep_alive", payload)
+        self.assertEqual(payload["stream"], False)
+        self.assertEqual(result["metrics"]["finish_reason"], "stop")
+
+    def test_summarization_forwards_explicit_adapter_v11_controls(self):
+        task = self._summary_task({
+            "max_bullets": 4,
+            "max_tokens": 128,
+            "temperature": 0.35,
+            "seed": 42,
+            "keep_alive": "0",
+        })
+        with mock.patch.object(
+            self.worker.requests,
+            "post",
+            return_value=self._ollama_summary_response("length"),
+        ) as post:
+            result = self.worker.execute_summarization(task)
+
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["options"], {
+            "temperature": 0.35,
+            "num_predict": 128,
+            "seed": 42,
+        })
+        self.assertEqual(payload["keep_alive"], "0")
+        self.assertEqual(result["metrics"]["finish_reason"], "length")
+
+    def test_summarization_rejects_invalid_adapter_v11_controls(self):
+        invalid_parameters = [
+            {"temperature": True},
+            {"temperature": 2.1},
+            {"temperature": float("nan")},
+            {"temperature": float("inf")},
+            {"max_tokens": True},
+            {"max_tokens": 257},
+            {"seed": True},
+            {"seed": "42"},
+            {"keep_alive": True},
+            {"keep_alive": "  "},
+        ]
+        for parameters in invalid_parameters:
+            with self.subTest(parameters=parameters):
+                task = self._summary_task(parameters)
+                with mock.patch.object(self.worker.requests, "post") as post:
+                    result = self.worker.execute_summarization(task)
+                self.assertEqual(result[0]["error"]["code"], "INVALID_PARAMETERS")
+                self.assertEqual(result[1], 400)
+                post.assert_not_called()
+
     def test_execute_route_dispatches_through_registry(self):
         task = {
             "protocol_version": "1.0",

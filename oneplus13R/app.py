@@ -2,6 +2,7 @@
 import os
 import re
 import json
+import math
 import time
 import threading
 import subprocess
@@ -615,17 +616,48 @@ def execute_summarization_task(task):
         )
 
     temperature = parameters.get("temperature", 0.2)
+    temperature_value = None
+    if isinstance(temperature, (int, float)) and not isinstance(temperature, bool):
+        try:
+            temperature_value = float(temperature)
+        except (OverflowError, ValueError):
+            temperature_value = None
+
     if (
-        not isinstance(temperature, (int, float))
-        or isinstance(temperature, bool)
-        or not 0.0 <= float(temperature) <= 2.0
+        temperature_value is None
+        or not math.isfinite(temperature_value)
+        or not 0.0 <= temperature_value <= 2.0
     ):
         return error_response(
             task,
             "INVALID_PARAMETERS",
-            "temperature must be a number between 0 and 2.",
+            "temperature must be a finite number between 0 and 2.",
             400
         )
+
+    if "seed" in parameters:
+        seed = parameters.get("seed")
+        if not isinstance(seed, int) or isinstance(seed, bool):
+            return error_response(
+                task,
+                "INVALID_PARAMETERS",
+                "seed must be an integer.",
+                400
+            )
+    else:
+        seed = None
+
+    if "cache_prompt" in parameters:
+        cache_prompt = parameters.get("cache_prompt")
+        if not isinstance(cache_prompt, bool):
+            return error_response(
+                task,
+                "INVALID_PARAMETERS",
+                "cache_prompt must be a boolean.",
+                400
+            )
+    else:
+        cache_prompt = None
 
     if not is_llm_server_healthy(force_refresh=True):
         return error_response(
@@ -649,15 +681,21 @@ def execute_summarization_task(task):
     start = time.perf_counter()
 
     try:
+        request_payload = {
+            "model": LLM_MODEL_NAME,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": temperature_value,
+            "max_tokens": max_tokens,
+            "stream": False
+        }
+        if seed is not None:
+            request_payload["seed"] = seed
+        if cache_prompt is not None:
+            request_payload["cache_prompt"] = cache_prompt
+
         response = requests.post(
             f"{LLM_SERVER_URL}/v1/chat/completions",
-            json={
-                "model": LLM_MODEL_NAME,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": float(temperature),
-                "max_tokens": max_tokens,
-                "stream": False
-            },
+            json=request_payload,
             timeout=(LLM_CONNECT_TIMEOUT_SECONDS, LLM_READ_TIMEOUT_SECONDS)
         )
         response.raise_for_status()

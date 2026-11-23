@@ -2,6 +2,7 @@
 import os
 import re
 import json
+import math
 import time
 import shutil
 import platform
@@ -61,6 +62,7 @@ ALLOWED_EXTENSIONS = {
 
 MAX_CONCURRENT_TASKS = 1
 MAX_INPUT_CHARACTERS = 100000
+MAX_SUMMARY_OUTPUT_TOKENS = 256
 
 HEARTBEAT_INTERVAL = 5
 METRICS_REFRESH_INTERVAL = 5
@@ -816,6 +818,77 @@ def execute_summarization(task):
             400
         )
 
+    temperature = parameters.get("temperature", 0.2)
+    temperature_value = None
+    if isinstance(temperature, (int, float)) and not isinstance(temperature, bool):
+        try:
+            temperature_value = float(temperature)
+        except (OverflowError, ValueError):
+            temperature_value = None
+
+    if (
+        temperature_value is None
+        or not math.isfinite(temperature_value)
+        or not 0.0 <= temperature_value <= 2.0
+    ):
+        return error_response(
+            task,
+            "INVALID_PARAMETERS",
+            "temperature must be a finite number between 0 and 2.",
+            400
+        )
+
+    if "max_tokens" in parameters:
+        max_tokens = parameters.get("max_tokens")
+        if (
+            not isinstance(max_tokens, int)
+            or isinstance(max_tokens, bool)
+            or not 1 <= max_tokens <= MAX_SUMMARY_OUTPUT_TOKENS
+        ):
+            return error_response(
+                task,
+                "INVALID_PARAMETERS",
+                f"max_tokens must be an integer between 1 and {MAX_SUMMARY_OUTPUT_TOKENS}.",
+                400
+            )
+    else:
+        max_tokens = None
+
+    if "seed" in parameters:
+        seed = parameters.get("seed")
+        if not isinstance(seed, int) or isinstance(seed, bool):
+            return error_response(
+                task,
+                "INVALID_PARAMETERS",
+                "seed must be an integer.",
+                400
+            )
+    else:
+        seed = None
+
+    if "keep_alive" in parameters:
+        keep_alive = parameters.get("keep_alive")
+        keep_alive_number = None
+        if isinstance(keep_alive, (int, float)) and not isinstance(keep_alive, bool):
+            try:
+                keep_alive_number = float(keep_alive)
+            except (OverflowError, ValueError):
+                keep_alive_number = None
+        valid_keep_alive = (
+            isinstance(keep_alive, str) and bool(keep_alive.strip())
+        ) or (
+            keep_alive_number is not None and math.isfinite(keep_alive_number)
+        )
+        if not valid_keep_alive:
+            return error_response(
+                task,
+                "INVALID_PARAMETERS",
+                "keep_alive must be a non-empty duration string or a finite number of seconds.",
+                400
+            )
+    else:
+        keep_alive = None
+
     prompt = (
         f"Summarize the extracted text below in no more than "
         f"{max_bullets} concise bullet points.\n"
@@ -830,16 +903,26 @@ def execute_summarization(task):
     start = time.perf_counter()
 
     try:
+        options = {
+            "temperature": temperature_value
+        }
+        if max_tokens is not None:
+            options["num_predict"] = max_tokens
+        if seed is not None:
+            options["seed"] = seed
+
+        request_payload = {
+            "model": MODEL_NAME,
+            "prompt": prompt,
+            "stream": False,
+            "options": options
+        }
+        if "keep_alive" in parameters:
+            request_payload["keep_alive"] = keep_alive
+
         response = requests.post(
             f"{OLLAMA_BASE_URL}/api/generate",
-            json={
-                "model": MODEL_NAME,
-                "prompt": prompt,
-                "stream": False,
-                "options": {
-                    "temperature": 0.2
-                }
-            },
+            json=request_payload,
             timeout=(10, 300)
         )
 
@@ -909,7 +992,8 @@ def execute_summarization(task):
             "prompt_evaluation_duration_ms": nanoseconds_to_ms("prompt_eval_duration"),
             "generation_duration_ms": nanoseconds_to_ms("eval_duration"),
             "prompt_tokens": ollama_result.get("prompt_eval_count"),
-            "generated_tokens": ollama_result.get("eval_count")
+            "generated_tokens": ollama_result.get("eval_count"),
+            "finish_reason": ollama_result.get("done_reason")
         }
     })
 
