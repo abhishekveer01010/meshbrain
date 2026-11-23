@@ -167,20 +167,27 @@ def _measurement_value(profile: dict[str, Any], section: str, name: str,
     return float(value)
 
 
+def _history_for_node_task(history: list[dict[str, Any]], node_id: str,
+                           task_type: str) -> list[dict[str, Any]]:
+    return [
+        sample for sample in history
+        if isinstance(sample, dict)
+        and sample.get("node_id") == node_id
+        and sample.get("task_type") == task_type
+    ]
+
+
 def _history_for_candidate(history: list[dict[str, Any]], node_id: str,
                            task_type: str, model_id: str | None,
                            runtime_name: str | None) -> list[dict[str, Any]]:
+    """Return samples with an exact task/model/device/runtime identity."""
     matched = []
-    for sample in history:
-        if not isinstance(sample, dict):
+    for sample in _history_for_node_task(history, node_id, task_type):
+        # Unknown identity is not a wildcard. A legacy sample without model or
+        # runtime metadata cannot calibrate a specifically identified executor.
+        if sample.get("model_id") != model_id:
             continue
-        if sample.get("node_id") != node_id or sample.get("task_type") != task_type:
-            continue
-        sample_model = sample.get("model_id")
-        sample_runtime = sample.get("runtime")
-        if sample_model is not None and sample_model != model_id:
-            continue
-        if sample_runtime is not None and sample_runtime != runtime_name:
+        if sample.get("runtime") != runtime_name:
             continue
         matched.append(sample)
     return matched
@@ -395,12 +402,16 @@ def _candidate_evaluation(node: dict[str, Any], task: dict[str, Any],
         if memory_available_mb is not None and _is_number(total_memory) and float(total_memory) > 0:
             memory_penalty = max(0.0, min(1.0, 1.0 - memory_available_mb / float(total_memory)))
 
-    history_rows = _history_for_candidate(
+    history_rows = (
+        _history_for_node_task(history, node_id, task_type)
+        if _nonempty_string(node_id) and _nonempty_string(task_type) else []
+    )
+    prediction_history_rows = _history_for_candidate(
         history, node_id, task_type, model_id, runtime_name
     ) if _nonempty_string(node_id) and _nonempty_string(task_type) else []
     successful_latency = [
         float(row["latency_ms"])
-        for row in history_rows
+        for row in prediction_history_rows
         if row.get("status") == "completed" and _is_number(row.get("latency_ms"))
         and float(row["latency_ms"]) > 0
     ]
@@ -426,17 +437,27 @@ def _candidate_evaluation(node: dict[str, Any], task: dict[str, Any],
             latency_source = "configured_prior"
 
     cold_penalty_ms = 0.0
+    cold_model_penalty_source = "not_applicable"
+    model_loaded_state = None
     model_warm_state = None
     if isinstance(model_state, dict):
+        model_loaded_state = model_state.get("loaded")
         model_warm_state = model_state.get("warm")
-        if model_state.get("warm") is False or model_state.get("loaded") is False:
+        if model_warm_state is False or model_loaded_state is False:
             cold_penalty_ms = float(predictor.get("cold_model_penalty_ms", 0.0))
+            cold_model_penalty_source = "configured_policy_penalty"
+        elif model_warm_state is True:
+            cold_model_penalty_source = "runtime_reports_warm"
+        elif model_loaded_state is True:
+            cold_model_penalty_source = "runtime_reports_loaded_warm_unknown"
+        else:
+            cold_model_penalty_source = "runtime_model_state_unknown"
     if latency_prediction_ms is not None:
         latency_prediction_ms += cold_penalty_ms
 
     successful_busy = [
         float(row["busy_time_ms"])
-        for row in history_rows
+        for row in prediction_history_rows
         if row.get("status") == "completed"
         and _is_number(row.get("busy_time_ms"))
         and float(row["busy_time_ms"]) > 0
@@ -457,13 +478,13 @@ def _candidate_evaluation(node: dict[str, Any], task: dict[str, Any],
     )
 
     network_samples = [
-        float(row["network_bytes"]) for row in history_rows
+        float(row["network_bytes"]) for row in prediction_history_rows
         if _is_number(row.get("network_bytes")) and float(row["network_bytes"]) >= 0
     ]
     network_bytes = float(statistics.median(network_samples)) if network_samples else None
 
     energy_samples = [
-        float(row["energy_joules_proxy"]) for row in history_rows
+        float(row["energy_joules_proxy"]) for row in prediction_history_rows
         if _is_number(row.get("energy_joules_proxy")) and float(row["energy_joules_proxy"]) >= 0
     ]
     energy_source = None
@@ -490,6 +511,8 @@ def _candidate_evaluation(node: dict[str, Any], task: dict[str, Any],
         "busy_time_prediction_ms": busy_time_prediction_ms,
         "busy_time_sample_count": len(successful_busy),
         "cold_model_penalty_ms": cold_penalty_ms,
+        "cold_model_penalty_source": cold_model_penalty_source,
+        "model_loaded_state": model_loaded_state,
         "model_warm_state": model_warm_state,
         "energy_joules_proxy": energy_joules,
         "energy_source": energy_source,
@@ -505,6 +528,19 @@ def _normalize_component(values: list[float]) -> list[float]:
     if math.isclose(low, high, rel_tol=1e-12, abs_tol=1e-12):
         return [0.0 for _ in values]
     return [(value - low) / (high - low) for value in values]
+
+
+def _normalize_latency_component(values: list[float]) -> list[float]:
+    """Score relative slowdown from the fastest feasible candidate.
+
+    Min-max scaling maps every non-tied candidate set to the full [0, 1]
+    interval, even when two latency estimates differ by only a fraction of a
+    percent. Relative slowdown preserves the magnitude of that difference.
+    """
+    best = min(values)
+    if best <= 0:
+        raise SchedulerError("latency values must be positive for relative normalization")
+    return [(value - best) / value for value in values]
 
 
 def decide(registry_snapshot: Any, history: Any, task: Any, policy: Any,
@@ -576,11 +612,16 @@ def decide(registry_snapshot: Any, history: Any, task: Any, policy: Any,
     }
 
     normalized_by_component: dict[str, list[float]] = {}
+    normalization_methods: dict[str, str] = {}
     for component in active_components:
         field = raw_field_map[component]
-        normalized_by_component[component] = _normalize_component(
-            [float(candidate[field]) for candidate in feasible]
-        )
+        values = [float(candidate[field]) for candidate in feasible]
+        if component == "latency":
+            normalized_by_component[component] = _normalize_latency_component(values)
+            normalization_methods[component] = "relative_slowdown_from_best"
+        else:
+            normalized_by_component[component] = _normalize_component(values)
+            normalization_methods[component] = "min_max"
 
     for index, candidate in enumerate(feasible):
         component_scores = {
@@ -627,6 +668,7 @@ def decide(registry_snapshot: Any, history: Any, task: Any, policy: Any,
         "configured_weights": copy.deepcopy(weights),
         "effective_weights": effective_weights,
         "active_components": active_components,
+        "normalization_methods": normalization_methods,
         "required_components": list(policy_doc.get("required_components", [])),
         "candidates": sorted(candidates, key=lambda candidate: str(candidate.get("node_id", ""))),
         "tie_break": "ascending_node_id",

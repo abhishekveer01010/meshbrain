@@ -218,8 +218,8 @@ class SchedulerDecisionTests(unittest.TestCase):
     def test_lowest_normalized_latency_wins(self):
         nodes = [m3_node("node-a"), m3_node("node-b")]
         history = [
-            {"node_id": "node-a", "task_type": "ocr", "status": "completed", "latency_ms": 900},
-            {"node_id": "node-b", "task_type": "ocr", "status": "completed", "latency_ms": 300},
+            {"node_id": "node-a", "task_type": "ocr", "runtime": "Tesseract", "status": "completed", "latency_ms": 900},
+            {"node_id": "node-b", "task_type": "ocr", "runtime": "Tesseract", "status": "completed", "latency_ms": 300},
         ]
         latency_policy = policy(
             weights={"latency": 1, "energy": 0, "network_bytes": 0,
@@ -233,7 +233,7 @@ class SchedulerDecisionTests(unittest.TestCase):
     def test_median_used_when_history_reaches_minimum_samples(self):
         nodes = [m3_node("node-a")]
         history = [
-            {"node_id": "node-a", "task_type": "ocr", "status": "completed", "latency_ms": value}
+            {"node_id": "node-a", "task_type": "ocr", "runtime": "Tesseract", "status": "completed", "latency_ms": value}
             for value in (100, 200, 300, 400, 10_000)
         ]
         decision = decide(
@@ -249,7 +249,7 @@ class SchedulerDecisionTests(unittest.TestCase):
     def test_ewma_used_below_minimum_sample_count(self):
         nodes = [m3_node("node-a")]
         history = [
-            {"node_id": "node-a", "task_type": "ocr", "status": "completed", "latency_ms": value}
+            {"node_id": "node-a", "task_type": "ocr", "runtime": "Tesseract", "status": "completed", "latency_ms": value}
             for value in (100, 200)
         ]
         source_policy = policy(
@@ -281,8 +281,62 @@ class SchedulerDecisionTests(unittest.TestCase):
         )
         by_id = {item["node_id"]: item for item in decision["candidates"]}
         self.assertEqual(by_id["node-cold"]["cold_model_penalty_ms"], 2000.0)
+        self.assertEqual(by_id["node-cold"]["model_loaded_state"], False)
+        self.assertEqual(by_id["node-cold"]["cold_model_penalty_source"], "configured_policy_penalty")
         self.assertEqual(by_id["node-unknown"]["cold_model_penalty_ms"], 0.0)
+        self.assertIsNone(by_id["node-unknown"]["model_loaded_state"])
         self.assertIsNone(by_id["node-unknown"]["model_warm_state"])
+        self.assertEqual(by_id["node-unknown"]["cold_model_penalty_source"], "runtime_model_state_unknown")
+
+    def test_history_identity_requires_exact_model_and_runtime(self):
+        node = m3_node("node-a", task_type="summarize", loaded=True)
+        history = [
+            {"node_id": "node-a", "task_type": "summarize", "model_id": "summary_model",
+             "runtime": "llama.cpp", "status": "completed", "latency_ms": 300},
+            {"node_id": "node-a", "task_type": "summarize", "status": "completed",
+             "latency_ms": 1},
+            {"node_id": "node-a", "task_type": "summarize", "model_id": "other_model",
+             "runtime": "llama.cpp", "status": "completed", "latency_ms": 2},
+            {"node_id": "node-a", "task_type": "summarize", "model_id": "summary_model",
+             "runtime": "other-runtime", "status": "completed", "latency_ms": 3},
+        ]
+        decision = decide(
+            [node], history, {"id": "summarize", "type": "summarize"},
+            policy(weights={"latency": 1, "energy": 0, "network_bytes": 0,
+                           "reliability": 0, "memory": 0}, required=["latency"]), NOW,
+        )
+        candidate = decision["candidates"][0]
+        self.assertEqual(candidate["latency_prediction_ms"], 300.0)
+        self.assertEqual(candidate["latency_sample_count"], 1)
+
+    def test_latency_relative_normalization_does_not_amplify_near_ties(self):
+        from meshbrain_scheduler import _normalize_latency_component
+
+        scores = _normalize_latency_component([5642.385, 5676.01288])
+        self.assertEqual(scores[0], 0.0)
+        self.assertAlmostEqual(scores[1], 0.005923, places=5)
+
+    def test_latency_relative_normalization_represents_relative_slowdown(self):
+        from meshbrain_scheduler import _normalize_latency_component
+
+        scores = _normalize_latency_component([100.0, 200.0, 400.0])
+        self.assertEqual(scores, [0.0, 0.5, 0.75])
+
+    def test_decision_reports_normalization_method(self):
+        nodes = [m3_node("node-a"), m3_node("node-b")]
+        history = [
+            {"node_id": "node-a", "task_type": "ocr", "runtime": "Tesseract", "status": "completed", "latency_ms": 100},
+            {"node_id": "node-b", "task_type": "ocr", "runtime": "Tesseract", "status": "completed", "latency_ms": 101},
+        ]
+        decision = decide(
+            nodes, history, {"id": "extract", "type": "ocr"},
+            policy(weights={"latency": 1, "energy": 0, "network_bytes": 0,
+                           "reliability": 0, "memory": 0}, required=["latency"]), NOW,
+        )
+        self.assertEqual(
+            decision["normalization_methods"],
+            {"latency": "relative_slowdown_from_best"},
+        )
 
     def test_requested_model_must_be_declared_and_available(self):
         node = m3_node("node-a", task_type="summarize")
@@ -394,7 +448,7 @@ class SchedulerDecisionTests(unittest.TestCase):
         )
         history = [{
             "node_id": "node-a", "task_type": "ocr", "status": "completed",
-            "latency_ms": 1000, "busy_time_ms": 1000,
+            "runtime": "Tesseract", "latency_ms": 1000, "busy_time_ms": 1000,
         }]
         decision = decide(
             [node], history, {"id": "extract", "type": "ocr"}, energy_policy, NOW
@@ -406,8 +460,8 @@ class SchedulerDecisionTests(unittest.TestCase):
     def test_network_bytes_component_uses_history_only(self):
         nodes = [m3_node("node-a"), m3_node("node-b")]
         history = [
-            {"node_id": "node-a", "task_type": "ocr", "status": "completed", "network_bytes": 900},
-            {"node_id": "node-b", "task_type": "ocr", "status": "completed", "network_bytes": 300},
+            {"node_id": "node-a", "task_type": "ocr", "runtime": "Tesseract", "status": "completed", "network_bytes": 900},
+            {"node_id": "node-b", "task_type": "ocr", "runtime": "Tesseract", "status": "completed", "network_bytes": 300},
         ]
         network_policy = policy(
             weights={"latency": 0, "energy": 0, "network_bytes": 1,

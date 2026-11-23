@@ -135,6 +135,7 @@ def history_sample_from_task_record(task_record: Any) -> dict[str, Any] | None:
             sample["network_bytes"] = float(network_bytes)
 
     decision = task_record.get("scheduling_decision")
+    selected_candidate = None
     if isinstance(decision, dict):
         selected_model = decision.get("selected_model_id")
         if isinstance(selected_model, str) and selected_model:
@@ -157,6 +158,32 @@ def history_sample_from_task_record(task_record: Any) -> dict[str, Any] | None:
                     sample["model_id"] = model_id
                 if isinstance(runtime, str) and runtime:
                     sample["runtime"] = runtime
+
+                loaded = selected_candidate.get("model_loaded_state")
+                warm = selected_candidate.get("model_warm_state")
+                if isinstance(loaded, bool):
+                    sample["model_loaded_state"] = loaded
+                if isinstance(warm, bool):
+                    sample["model_warm_state"] = warm
+
+    # Preserve runtime-reported model timing as separate observations. These
+    # diagnostics are not silently folded into worker execution or HTTP RTT.
+    metrics = task_record.get("worker_metrics")
+    if isinstance(metrics, dict):
+        for field in (
+            "model_load_duration_ms",
+            "generation_duration_ms",
+            "prompt_evaluation_duration_ms",
+            "generated_tokens",
+            "prompt_tokens",
+        ):
+            value = metrics.get(field)
+            if _finite_number(value) and float(value) >= 0:
+                sample[field] = float(value)
+
+    finished_at = task_record.get("finished_at")
+    if isinstance(finished_at, str) and _parse_timestamp(finished_at) is not None:
+        sample["finished_at"] = finished_at
 
     return sample
 

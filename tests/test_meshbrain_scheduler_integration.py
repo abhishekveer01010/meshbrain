@@ -189,6 +189,51 @@ class SchedulerHistoryIntegrationTests(unittest.TestCase):
         self.assertEqual(history[1]["runtime"], "Tesseract")
         self.assertEqual(history[1]["model_id"], "model-a")
 
+    def test_history_sample_preserves_model_state_and_runtime_timing(self):
+        sample = history_sample_from_task_record({
+            "task_type": "summarize",
+            "node_id": "node-a",
+            "status": "completed",
+            "finished_at": "2026-11-24T10:00:00+00:00",
+            "client_roundtrip_ms": 1200,
+            "worker_metrics": {
+                "execution_time_ms": 1100,
+                "model_load_duration_ms": 250,
+                "generation_duration_ms": 500,
+                "prompt_evaluation_duration_ms": 200,
+                "generated_tokens": 64,
+                "prompt_tokens": 120,
+            },
+            "scheduling_decision": {
+                "selected_model_id": "summary_model",
+                "candidates": [{
+                    "node_id": "node-a",
+                    "model_id": "summary_model",
+                    "runtime": "Ollama",
+                    "model_loaded_state": False,
+                    "model_warm_state": None,
+                }],
+            },
+        })
+        self.assertEqual(sample["model_id"], "summary_model")
+        self.assertEqual(sample["runtime"], "Ollama")
+        self.assertFalse(sample["model_loaded_state"])
+        self.assertNotIn("model_warm_state", sample)
+        self.assertEqual(sample["model_load_duration_ms"], 250.0)
+        self.assertEqual(sample["generation_duration_ms"], 500.0)
+        self.assertEqual(sample["generated_tokens"], 64.0)
+        self.assertEqual(sample["finished_at"], "2026-11-24T10:00:00+00:00")
+
+    def test_history_sample_keeps_unknown_model_load_duration_unknown(self):
+        sample = history_sample_from_task_record({
+            "task_type": "summarize",
+            "node_id": "node-a",
+            "status": "completed",
+            "client_roundtrip_ms": 1000,
+            "worker_metrics": {"execution_time_ms": 900},
+        })
+        self.assertNotIn("model_load_duration_ms", sample)
+
     def test_history_sample_ignores_records_without_assigned_node(self):
         self.assertIsNone(history_sample_from_task_record({
             "task_type": "ocr", "status": "failed"
@@ -278,8 +323,8 @@ class M4SelectionIntegrationTests(unittest.TestCase):
         now = 1_800_000_000.0
         nodes = [ocr_node("node-a", now), ocr_node("node-b", now)]
         history = [
-            {"node_id": "node-a", "task_type": "ocr", "status": "completed", "latency_ms": 800},
-            {"node_id": "node-b", "task_type": "ocr", "status": "completed", "latency_ms": 200},
+            {"node_id": "node-a", "task_type": "ocr", "runtime": "Tesseract", "status": "completed", "latency_ms": 800},
+            {"node_id": "node-b", "task_type": "ocr", "runtime": "Tesseract", "status": "completed", "latency_ms": 200},
         ]
         selected, decision = select_m4_worker(
             nodes,
