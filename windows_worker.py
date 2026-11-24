@@ -10,6 +10,7 @@ import threading
 import subprocess
 import tempfile
 import copy
+from pathlib import Path
 import requests
 import psutil
 
@@ -25,6 +26,15 @@ from meshbrain_capabilities import (
     validate_capability_document,
 )
 from meshbrain_executor_registry import ExecutorRegistry, ExecutorSpec
+from meshbrain_vision import (
+    MODEL_ID as VISION_MODEL_ID,
+    MODEL_NAME as VISION_MODEL_NAME,
+    MODEL_SHA256 as VISION_MODEL_SHA256,
+    MODEL_SIZE_BYTES as VISION_MODEL_SIZE_BYTES,
+    MobileNetV2Classifier,
+    VisionInputError,
+    VisionRuntimeError,
+)
 
 
 app = Flask(__name__)
@@ -73,8 +83,24 @@ app.config["MAX_CONTENT_LENGTH"] = MAX_IMAGE_SIZE + 65536
 task_lock = threading.BoundedSemaphore(MAX_CONCURRENT_TASKS)
 
 SUMMARY_MODEL_ID = "summary_model"
+VISION_CAPABILITY_REFRESH_INTERVAL = 30.0
+VISION_MODEL_PATH = Path(__file__).resolve().parent / "data" / "models" / "vision" / "mobilenetv2-12.onnx"
+VISION_LABELS_PATH = Path(__file__).resolve().parent / "data" / "models" / "vision" / "synset.txt"
 OLLAMA_CAPABILITY_REFRESH_INTERVAL = 10.0
 OLLAMA_PROBE_TIMEOUT = (1.0, 2.0)
+
+VISION_CLASSIFIER = MobileNetV2Classifier(
+    model_path=VISION_MODEL_PATH,
+    labels_path=VISION_LABELS_PATH,
+    expected_size=VISION_MODEL_SIZE_BYTES,
+    expected_sha256=VISION_MODEL_SHA256,
+)
+
+_VISION_RUNTIME_CACHE = {
+    "sampled_at_monotonic": 0.0,
+    "state": None,
+}
+_VISION_RUNTIME_LOCK = threading.Lock()
 
 _OLLAMA_RUNTIME_CACHE = {
     "sampled_at_monotonic": 0.0,
@@ -220,6 +246,46 @@ def _ollama_response_contains_model(payload):
             return True
 
     return False
+
+
+def _probe_vision_runtime(force_refresh=False):
+    now_monotonic = time.monotonic()
+
+    with _VISION_RUNTIME_LOCK:
+        cache_age = now_monotonic - _VISION_RUNTIME_CACHE["sampled_at_monotonic"]
+        cached = _VISION_RUNTIME_CACHE["state"]
+
+        if (
+            not force_refresh
+            and cached is not None
+            and cache_age < VISION_CAPABILITY_REFRESH_INTERVAL
+        ):
+            return copy.deepcopy(cached)
+
+        try:
+            classifier_state = VISION_CLASSIFIER.ensure_ready()
+            state = {
+                "available": True,
+                "loaded": bool(classifier_state.get("loaded")),
+                "reason": None,
+            }
+        except VisionRuntimeError as error:
+            state = {
+                "available": False,
+                "loaded": False,
+                "reason": error.code,
+            }
+        except Exception:
+            state = {
+                "available": False,
+                "loaded": False,
+                "reason": "vision_runtime_initialization_failed",
+            }
+
+        state["sampled_at"] = time.time()
+        _VISION_RUNTIME_CACHE["sampled_at_monotonic"] = now_monotonic
+        _VISION_RUNTIME_CACHE["state"] = copy.deepcopy(state)
+        return copy.deepcopy(state)
 
 
 def _probe_ollama_runtime(force_refresh=False):
@@ -998,6 +1064,118 @@ def execute_summarization(task):
     })
 
 
+def execute_vision(task):
+    if request.mimetype != "multipart/form-data":
+        return error_response(
+            task,
+            "INVALID_CONTENT_TYPE",
+            "Vision requires multipart/form-data.",
+            415,
+        )
+
+    image = request.files.get("image")
+    if image is None or not image.filename:
+        return error_response(
+            task,
+            "MISSING_IMAGE",
+            "An image attachment is required.",
+            400,
+        )
+
+    extension = os.path.splitext(image.filename)[1].lower()
+    if extension not in ALLOWED_EXTENSIONS:
+        return error_response(
+            task,
+            "UNSUPPORTED_IMAGE_FORMAT",
+            "Unsupported image format.",
+            415,
+        )
+
+    parameters = task.get("parameters", {})
+    top_k = parameters.get("top_k", 5)
+    if (
+        not isinstance(top_k, int)
+        or isinstance(top_k, bool)
+        or not 1 <= top_k <= 10
+    ):
+        return error_response(
+            task,
+            "INVALID_TOP_K",
+            "top_k must be an integer between 1 and 10.",
+            400,
+        )
+
+    try:
+        image_bytes = image.read(MAX_IMAGE_SIZE + 1)
+    except Exception:
+        return error_response(
+            task,
+            "IMAGE_READ_FAILED",
+            "The image attachment could not be read.",
+            400,
+        )
+
+    if not image_bytes:
+        return error_response(
+            task,
+            "MISSING_IMAGE",
+            "The image attachment is empty.",
+            400,
+        )
+
+    if len(image_bytes) > MAX_IMAGE_SIZE:
+        return error_response(
+            task,
+            "IMAGE_TOO_LARGE",
+            "Image exceeds configured size limit.",
+            413,
+        )
+
+    task_start = time.perf_counter()
+    try:
+        output, vision_metrics = VISION_CLASSIFIER.predict(
+            image_bytes,
+            top_k=top_k,
+        )
+    except VisionInputError as error:
+        return error_response(
+            task,
+            "INVALID_IMAGE",
+            str(error),
+            400,
+        )
+    except VisionRuntimeError as error:
+        return error_response(
+            task,
+            "VISION_RUNTIME_UNAVAILABLE",
+            f"Vision runtime failed: {error.code}",
+            503,
+        )
+    except Exception:
+        return error_response(
+            task,
+            "VISION_EXECUTION_FAILED",
+            "Vision inference failed.",
+            500,
+        )
+
+    execution_time_ms = (time.perf_counter() - task_start) * 1000.0
+    metrics = dict(vision_metrics)
+    metrics["execution_time_ms"] = round(execution_time_ms, 2)
+    metrics["input_size_bytes"] = len(image_bytes)
+
+    return jsonify({
+        "protocol_version": "1.0",
+        "workflow_id": task["workflow_id"],
+        "task_id": task["task_id"],
+        "node_id": NODE_ID,
+        "task_type": "vision",
+        "status": "completed",
+        "output": output,
+        "metrics": metrics,
+    })
+
+
 EXECUTOR_REGISTRY = ExecutorRegistry()
 
 EXECUTOR_REGISTRY.register(ExecutorSpec(
@@ -1036,6 +1214,23 @@ EXECUTOR_REGISTRY.register(ExecutorSpec(
     },
 ))
 
+EXECUTOR_REGISTRY.register(ExecutorSpec(
+    task_type="vision",
+    executor_id="onnx_mobilenetv2_classifier",
+    version="1.0.0",
+    transport="multipart/form-data",
+    input_contract={"type": "image", "formats": sorted(ALLOWED_EXTENSIONS)},
+    output_contract={"type": "classifications", "class_count": 1000, "top_k_max": 10},
+    runtime={"name": "ONNX Runtime", "model_id": VISION_MODEL_ID, "provider": "CPUExecutionProvider"},
+    handler=execute_vision,
+    resource_requirements={
+        "memory_min_mb": None,
+        "logical_cores_min": None,
+        "gpu_required": False,
+    },
+))
+
+
 # Retain the legacy mapping for code that imports EXECUTORS directly.
 EXECUTORS = {
     task_type: EXECUTOR_REGISTRY.get(task_type).handler
@@ -1062,10 +1257,17 @@ def build_capabilities():
                 "runtime": "Ollama",
                 "name": MODEL_NAME,
                 "memory_required_mb": None,
-            }
+            },
+            VISION_MODEL_ID: {
+                "runtime": "ONNX Runtime",
+                "name": VISION_MODEL_NAME,
+                "memory_required_mb": None,
+            },
         },
         hardware=_read_hardware_manifest(),
     )
+
+    vision_state = _probe_vision_runtime()
 
     runtime_profile = {
         "schema_version": RUNTIME_PROFILE_SCHEMA_VERSION,
@@ -1085,6 +1287,12 @@ def build_capabilities():
                 "sampled_at": ollama_state["sampled_at"],
                 "reason": ollama_state["reason"],
             },
+            "vision": {
+                "available": vision_state["available"],
+                "status": "ready" if vision_state["available"] else "unavailable",
+                "sampled_at": vision_state["sampled_at"],
+                "reason": vision_state["reason"],
+            },
         },
         "models": {
             SUMMARY_MODEL_ID: {
@@ -1093,7 +1301,14 @@ def build_capabilities():
                 "warm": None,
                 "sampled_at": ollama_state["sampled_at"],
                 "reason": ollama_state["reason"],
-            }
+            },
+            VISION_MODEL_ID: {
+                "available": vision_state["available"],
+                "loaded": vision_state["loaded"],
+                "warm": None,
+                "sampled_at": vision_state["sampled_at"],
+                "reason": vision_state["reason"],
+            },
         },
         "resources": _build_runtime_resource_measurements(),
     }
@@ -1116,6 +1331,13 @@ def build_capabilities():
                 "model": MODEL_NAME,
                 "input_type": "text",
                 "output_type": "summary"
+            },
+            "vision": {
+                "runtime": "ONNX Runtime",
+                "model": VISION_MODEL_NAME,
+                "provider": "CPUExecutionProvider",
+                "input_type": "image",
+                "output_type": "classifications"
             }
         },
         "max_concurrent_tasks": MAX_CONCURRENT_TASKS,
@@ -1172,7 +1394,7 @@ def execute():
         return error_response(
             {},
             "INVALID_CONTENT_TYPE",
-            "Use JSON for summarization or multipart for OCR.",
+            "Use JSON for summarization or multipart for image tasks.",
             415
         )
 

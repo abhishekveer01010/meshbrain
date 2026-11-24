@@ -113,8 +113,23 @@ class WindowsWorkerM3CapabilityTests(unittest.TestCase):
         with self.worker._OLLAMA_RUNTIME_LOCK:
             self.worker._OLLAMA_RUNTIME_CACHE["sampled_at_monotonic"] = 0.0
             self.worker._OLLAMA_RUNTIME_CACHE["state"] = None
+        with self.worker._VISION_RUNTIME_LOCK:
+            self.worker._VISION_RUNTIME_CACHE["sampled_at_monotonic"] = 0.0
+            self.worker._VISION_RUNTIME_CACHE["state"] = None
         with self.worker._RESOURCE_METRICS_LOCK:
             self.worker._RESOURCE_METRICS_CACHE.clear()
+        self.vision_probe = mock.patch.object(
+            self.worker,
+            "_probe_vision_runtime",
+            return_value={
+                "available": False,
+                "loaded": False,
+                "reason": "onnxruntime_not_installed",
+                "sampled_at": 1_800_000_000.0,
+            },
+        )
+        self.vision_probe.start()
+        self.addCleanup(self.vision_probe.stop)
 
     def _mock_ollama(self, installed=True, loaded=None, tags_error=None, ps_error=None):
         model = self.worker.MODEL_NAME
@@ -155,11 +170,13 @@ class WindowsWorkerM3CapabilityTests(unittest.TestCase):
         self.assertEqual(validated["node_id"], "windows-m3-test")
         self.assertIn("ocr", validated["engines"])
         self.assertIn("summarize", validated["engines"])
+        self.assertIn("vision", validated["engines"])
         self.assertEqual(set(validated["tasks"]), {"ocr", "summarize"})
         self.assertEqual(
             set(validated["manifest"]["executors"]),
-            {"ocr", "summarize"},
+            {"ocr", "summarize", "vision"},
         )
+        self.assertFalse(validated["runtime_profile"]["executors"]["vision"]["available"])
         model_state = validated["runtime_profile"]["models"]["summary_model"]
         self.assertTrue(model_state["available"])
         self.assertIsNone(model_state["loaded"])
@@ -177,6 +194,7 @@ class WindowsWorkerM3CapabilityTests(unittest.TestCase):
 
         self.assertEqual(document["tasks"], ["ocr"])
         self.assertIn("summarize", document["manifest"]["executors"])
+        self.assertIn("vision", document["manifest"]["executors"])
         model_state = document["runtime_profile"]["models"]["summary_model"]
         self.assertFalse(model_state["available"])
         self.assertEqual(model_state["reason"], "configured_model_not_installed")
@@ -350,14 +368,99 @@ class WindowsWorkerM3CapabilityTests(unittest.TestCase):
         self.assertEqual(response, {"dispatch": "ok"})
         dispatch.assert_called_once_with("ocr", task)
 
+    def test_vision_capability_is_advertised_only_when_runtime_is_ready(self):
+        ready_state = {
+            "available": True,
+            "loaded": True,
+            "reason": None,
+            "sampled_at": 1_800_000_001.0,
+        }
+        with mock.patch.object(self.worker, "_probe_vision_runtime", return_value=ready_state):
+            with self._mock_ollama(installed=True, loaded=True)[0]:
+                document = self.worker.build_capabilities()
+
+        self.assertIn("vision", document["tasks"])
+        self.assertTrue(document["runtime_profile"]["executors"]["vision"]["available"])
+        self.assertTrue(document["runtime_profile"]["models"][self.worker.VISION_MODEL_ID]["loaded"])
+
+    def test_execute_vision_returns_ranked_classifications(self):
+        class _Upload:
+            filename = "test.png"
+
+            def read(self, size):
+                self.asserted_limit = size
+                return b"image-bytes"
+
+        upload = _Upload()
+        self.worker.request.mimetype = "multipart/form-data"
+        self.worker.request.files = {"image": upload}
+        task = {
+            "protocol_version": "1.0",
+            "workflow_id": "workflow-vision-test",
+            "task_id": "task-vision-test",
+            "task_type": "vision",
+            "input": {"attachment": "image", "filename": "test.png"},
+            "parameters": {"top_k": 2},
+        }
+        expected_output = {
+            "model_id": "mobilenetv2-12",
+            "predictions": [{"rank": 1, "label": "cat", "confidence": 0.9}],
+        }
+        expected_metrics = {
+            "preprocessing_time_ms": 1.0,
+            "inference_time_ms": 2.0,
+            "execution_time_ms": 3.0,
+            "model_load_duration_ms": 4.0,
+        }
+
+        with mock.patch.object(
+            self.worker.VISION_CLASSIFIER,
+            "predict",
+            return_value=(expected_output, expected_metrics),
+        ) as predict:
+            response = self.worker.execute_vision(task)
+
+        self.assertEqual(response["task_type"], "vision")
+        self.assertEqual(response["status"], "completed")
+        self.assertEqual(response["output"], expected_output)
+        self.assertEqual(response["metrics"]["input_size_bytes"], len(b"image-bytes"))
+        self.assertEqual(upload.asserted_limit, self.worker.MAX_IMAGE_SIZE + 1)
+        predict.assert_called_once_with(b"image-bytes", top_k=2)
+
+    def test_execute_vision_rejects_invalid_top_k_before_inference(self):
+        class _Upload:
+            filename = "test.png"
+
+            def read(self, size):
+                return b"image-bytes"
+
+        self.worker.request.mimetype = "multipart/form-data"
+        self.worker.request.files = {"image": _Upload()}
+        task = {
+            "protocol_version": "1.0",
+            "workflow_id": "workflow-vision-test",
+            "task_id": "task-vision-test",
+            "task_type": "vision",
+            "input": {},
+            "parameters": {"top_k": 11},
+        }
+
+        with mock.patch.object(self.worker.VISION_CLASSIFIER, "predict") as predict:
+            response, status = self.worker.execute_vision(task)
+
+        self.assertEqual(status, 400)
+        self.assertEqual(response["error"]["code"], "INVALID_TOP_K")
+        predict.assert_not_called()
+
     def test_executor_registry_is_the_dispatch_source_and_legacy_mapping_is_preserved(self):
         self.assertEqual(
             self.worker.EXECUTOR_REGISTRY.task_types(),
-            ["ocr", "summarize"],
+            ["ocr", "summarize", "vision"],
         )
         self.assertTrue(self.worker.EXECUTOR_REGISTRY.supports("ocr"))
         self.assertTrue(self.worker.EXECUTOR_REGISTRY.supports("summarize"))
-        self.assertEqual(set(self.worker.EXECUTORS), {"ocr", "summarize"})
+        self.assertTrue(self.worker.EXECUTOR_REGISTRY.supports("vision"))
+        self.assertEqual(set(self.worker.EXECUTORS), {"ocr", "summarize", "vision"})
 
 
 if __name__ == "__main__":

@@ -39,7 +39,9 @@ API_TOKEN = CONFIG["cluster"]["api_token"]
 PROTOCOL_VERSION = "1.0"
 
 OCR_TIMEOUT = (10, 120)
+VISION_TIMEOUT = (10, 120)
 SUMMARIZATION_TIMEOUT = (10, 300)
+IMAGE_TASK_TYPES = frozenset({"ocr", "vision"})
 
 OCR_BENCHMARK_PARAMETERS = {
     "language": "eng",
@@ -443,7 +445,7 @@ def discover_worker(
     eligible_workers = discover_workers(task_type)
     workload_sha256 = None
 
-    if task_type == "ocr" and isinstance(resolved_input, dict):
+    if task_type in IMAGE_TASK_TYPES and isinstance(resolved_input, dict):
         image_value = resolved_input.get("image")
         if isinstance(image_value, (str, Path)) and Path(image_value).is_file():
             workload_sha256 = sha256_file(image_value)
@@ -547,19 +549,19 @@ def execute_remote_task(
 
     start = time.perf_counter()
 
-    if task_type == "ocr":
+    if task_type in IMAGE_TASK_TYPES:
         image_value = resolved_input.get("image")
 
         if not isinstance(image_value, (str, Path)):
             raise RuntimeError(
-                "OCR task requires an image path as a string."
+                f"{task_type.upper()} task requires an image path as a string."
             )
 
         image_path = Path(image_value)
 
         if not image_path.is_file():
             raise FileNotFoundError(
-                f"OCR input image not found: {image_path}"
+                f"{task_type.upper()} input image not found: {image_path}"
             )
 
         envelope["input"] = {
@@ -588,7 +590,7 @@ def execute_remote_task(
                         mime_type
                     )
                 },
-                timeout=OCR_TIMEOUT
+                timeout=(VISION_TIMEOUT if task_type == "vision" else OCR_TIMEOUT)
             )
 
     elif task_type == "summarize":
