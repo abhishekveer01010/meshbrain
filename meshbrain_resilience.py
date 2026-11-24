@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from meshbrain_dag import get_ready_tasks, load_workflow, resolve_references
+from meshbrain_admission import AdmissionRejected, SQLiteAdmissionController
 
 
 
@@ -537,12 +538,15 @@ def _execute_stage(
     sha256_file,
     get_registry_nodes_fn=None,
     membership_poll_seconds=1.0,
+    admission_controller=None,
+    admission_config=None,
 ):
     logical_task_id = f"{workflow_id}:{task['id']}"
     max_attempts = int(resilience_config["max_attempts"])
     max_busy_deferrals = int(resilience_config["max_busy_deferrals"])
     busy_backoff = float(resilience_config["busy_backoff_seconds"])
     supervisor_poll = float(resilience_config["supervisor_poll_seconds"])
+    admission_config = admission_config or {}
     excluded_nodes = store.get_excluded_nodes(logical_task_id)
     consumed_attempts = store.count_consumed_attempts(logical_task_id)
     busy_deferrals = 0
@@ -582,7 +586,72 @@ def _execute_stage(
         lease = _lease_seconds(store, task["type"], selected["node_id"], resilience_config)
         attempt_no = consumed_attempts + 1
         attempt_id = f"{task['id']}-{uuid.uuid4().hex}"
-        store.create_attempt(
+        reservation = None
+        reservation_renew_interval = None
+
+        if admission_controller is not None:
+            capabilities = selected.get("capabilities", {})
+            if not isinstance(capabilities, dict):
+                capabilities = {}
+            manifest_limit = capabilities.get("max_concurrent_tasks", 1)
+            if (
+                isinstance(manifest_limit, bool)
+                or not isinstance(manifest_limit, int)
+                or manifest_limit < 1
+            ):
+                print(
+                    f"[M5] Invalid or missing concurrency limit for {selected['node_id']}; "
+                    "using the conservative limit of 1."
+                )
+                manifest_limit = 1
+
+            queue_timeout = float(
+                task.get(
+                    "admission_timeout_seconds",
+                    admission_config.get("default_queue_timeout_seconds", 300.0),
+                )
+            )
+            task_deadline = task.get("deadline_at")
+            deadline_at = (
+                float(task_deadline)
+                if task_deadline is not None
+                else time.time() + queue_timeout
+            )
+            reservation_lease_buffer = max(
+                0.0,
+                float(admission_config.get("reservation_lease_buffer_seconds", 30.0)),
+            )
+            reservation_ttl = max(
+                float(admission_config.get("reservation_ttl_seconds", 60.0)),
+                lease + reservation_lease_buffer,
+            )
+            configured_renew_interval = float(
+                admission_config.get(
+                    "reservation_renew_interval_seconds", reservation_ttl / 3.0
+                )
+            )
+            reservation_renew_interval = max(
+                0.01, min(configured_renew_interval, reservation_ttl / 3.0)
+            )
+
+            try:
+                reservation = admission_controller.acquire(
+                    node_id=selected["node_id"],
+                    max_concurrent_tasks=manifest_limit,
+                    request_id=f"{workflow_id}:{attempt_id}",
+                    priority=float(task.get("priority", 0.0)),
+                    deadline_at=deadline_at,
+                    reservation_ttl_seconds=reservation_ttl,
+                )
+            except AdmissionRejected as error:
+                print(
+                    f"[M5] Admission rejected before dispatch: {error.error_code} "
+                    f"(HTTP {error.status_code}) — {error}"
+                )
+                raise
+
+        try:
+            store.create_attempt(
             attempt_id,
             logical_task_id,
             attempt_no,
@@ -590,7 +659,11 @@ def _execute_stage(
             selected.get("incarnation"),
             lease,
             decision=decision,
-        )
+            )
+        except Exception:
+            if reservation is not None:
+                reservation.release()
+            raise
         print(
             f"[M1] Dispatch {attempt_no}/{max_attempts}: {task['id']} "
             f"-> {selected['node_id']} (lease={lease:.2f}s)"
@@ -607,8 +680,35 @@ def _execute_stage(
             completion_event=completion,
             attempt_outcome=outcome,
             current_registry_fn=get_registry_nodes_fn,
+            current_reservation=reservation,
+            current_renew_interval=reservation_renew_interval,
         ):
+            renewal_stop = threading.Event()
+            renewal_thread = None
+
+            def keep_reservation_alive():
+                while not renewal_stop.wait(current_renew_interval):
+                    try:
+                        renewed = current_reservation.renew()
+                    except Exception as renewal_error:
+                        print("[M5] Reservation renewal temporarily failed:", renewal_error)
+                        continue
+                    if not renewed:
+                        print(
+                            "[M5] Reservation ownership was lost while dispatch remained active:",
+                            current_reservation.request_id,
+                        )
+                        return
+
+
             try:
+                if current_reservation is not None:
+                    renewal_thread = threading.Thread(
+                        target=keep_reservation_alive,
+                        name=f"meshbrain-admission-renew-{current_attempt_id}",
+                        daemon=True,
+                    )
+                    renewal_thread.start()
                 result, roundtrip_ms, http_status, wire_task_id = execute_remote_task_fn(
                     current_selected,
                     workflow_id,
@@ -680,9 +780,24 @@ def _execute_stage(
                         store.mark_attempt(current_attempt_id, "failed", type(error).__name__)
                         attempt_outcome.update({"kind": "failed", "error": str(error)})
             finally:
+                renewal_stop.set()
+                if renewal_thread is not None:
+                    renewal_thread.join(timeout=max(1.0, current_renew_interval * 2))
+                if current_reservation is not None:
+                    try:
+                        current_reservation.release()
+                    except Exception as release_error:
+                        print("[M5] Reservation release failed; expiry will recover the slot:", release_error)
                 completion_event.set()
 
-        threading.Thread(target=worker_call, daemon=True).start()
+        dispatch_thread = threading.Thread(target=worker_call, daemon=True)
+        try:
+            dispatch_thread.start()
+        except Exception:
+            if reservation is not None:
+                reservation.release()
+            store.mark_attempt(attempt_id, "failed", "DISPATCH_THREAD_START_FAILED")
+            raise
         deadline = time.monotonic() + lease
         membership_poll = max(0.1, float(membership_poll_seconds))
         next_membership_poll = time.monotonic()
@@ -792,6 +907,17 @@ def run_resilient_workflow(
 ):
     database_path = Path(project_directory) / "data" / "state" / "meshbrain.db"
     store = ResilienceStore(database_path)
+    admission_config = resilience_config.get("admission", {})
+    admission_controller = SQLiteAdmissionController(
+        database_path,
+        queue_capacity=int(admission_config.get("queue_capacity", 32)),
+        aging_interval_seconds=float(admission_config.get("aging_interval_seconds", 10.0)),
+        poll_interval_seconds=float(admission_config.get("poll_interval_seconds", 0.05)),
+        default_queue_timeout_seconds=float(
+            admission_config.get("default_queue_timeout_seconds", 300.0)
+        ),
+        reservation_ttl_seconds=float(admission_config.get("reservation_ttl_seconds", 60.0)),
+    )
     workflow_start = time.perf_counter()
     workflow_started_at = _utc_now()
 
@@ -864,6 +990,8 @@ def run_resilient_workflow(
                     membership_poll_seconds=resilience_config.get(
                         "membership_poll_seconds", 1.0
                     ),
+                    admission_controller=admission_controller,
+                    admission_config=admission_config,
                 )
                 task_results[task_id] = {"output": output}
                 task_states[task_id] = "completed"
