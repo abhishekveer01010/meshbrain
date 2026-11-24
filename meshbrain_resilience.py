@@ -6,11 +6,17 @@ import sqlite3
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from meshbrain_dag import get_ready_tasks, load_workflow, resolve_references
+from meshbrain_dag import (
+    get_ready_tasks,
+    load_workflow,
+    order_ready_tasks_by_upward_rank,
+    resolve_references,
+)
 from meshbrain_admission import AdmissionRejected, SQLiteAdmissionController
 
 
@@ -918,6 +924,27 @@ def run_resilient_workflow(
         ),
         reservation_ttl_seconds=float(admission_config.get("reservation_ttl_seconds", 60.0)),
     )
+
+    max_parallel_stages = resilience_config.get("max_parallel_stages", 4)
+    if (
+        isinstance(max_parallel_stages, bool)
+        or not isinstance(max_parallel_stages, int)
+        or max_parallel_stages < 1
+    ):
+        raise ValueError("resilience.max_parallel_stages must be a positive integer.")
+
+    duration_estimates = dict(
+        resilience_config.get("fallback_execution_seconds", {})
+    )
+    configured_estimates = resilience_config.get(
+        "stage_duration_estimates_seconds", {}
+    )
+    if not isinstance(configured_estimates, dict):
+        raise ValueError(
+            "resilience.stage_duration_estimates_seconds must be an object."
+        )
+    duration_estimates.update(configured_estimates)
+
     workflow_start = time.perf_counter()
     workflow_started_at = _utc_now()
 
@@ -957,9 +984,18 @@ def run_resilient_workflow(
             if not ready:
                 raise RuntimeError(f"No executable tasks remain: {task_states}")
 
+            ready = order_ready_tasks_by_upward_rank(
+                workflow,
+                ready,
+                duration_estimates=duration_estimates,
+            )
+            print("[M6] Ready-stage upward-rank order:", ready)
+
+            stage_specs = []
             for task_id in ready:
                 if task_states.get(task_id) == "completed":
                     continue
+
                 task = tasks_by_id[task_id]
                 logical_task_id = f"{workflow_id}:{task_id}"
                 resolved_input = resolve_references(
@@ -967,35 +1003,92 @@ def run_resilient_workflow(
                     supplied_inputs,
                     task_results,
                 )
-                store.mark_stage_running(logical_task_id)
                 record = {
                     "stage_id": task_id,
                     "logical_task_id": logical_task_id,
                     "task_type": task["type"],
-                    "started_at": _utc_now(),
                 }
-                task_records.append(record)
-                output = _execute_stage(
-                    workflow_id,
-                    task,
-                    resolved_input,
-                    scheduler_policy,
-                    store,
-                    resilience_config,
-                    discover_workers_fn,
-                    select_worker_fn,
-                    execute_remote_task_fn,
-                    sha256_file,
-                    get_registry_nodes_fn=get_registry_nodes_fn,
-                    membership_poll_seconds=resilience_config.get(
-                        "membership_poll_seconds", 1.0
-                    ),
-                    admission_controller=admission_controller,
-                    admission_config=admission_config,
+
+                stage_specs.append(
+                    (task_id, task, resolved_input, logical_task_id, record)
                 )
-                task_results[task_id] = {"output": output}
-                task_states[task_id] = "completed"
-                record.update({"status": "completed", "finished_at": _utc_now()})
+
+            if not stage_specs:
+                continue
+
+            active_parallelism = min(max_parallel_stages, len(stage_specs))
+            print(
+                f"[M6] Executing {len(stage_specs)} independent ready stages "
+                f"in batches of at most {active_parallelism}"
+            )
+
+            for batch_start in range(0, len(stage_specs), active_parallelism):
+                stage_batch = stage_specs[
+                    batch_start:batch_start + active_parallelism
+                ]
+
+                for _, _, _, logical_task_id, record in stage_batch:
+                    record["started_at"] = _utc_now()
+                    store.mark_stage_running(logical_task_id)
+                    task_records.append(record)
+
+                batch_errors = []
+
+                with ThreadPoolExecutor(
+                    max_workers=len(stage_batch),
+                    thread_name_prefix="meshbrain-stage",
+                ) as stage_pool:
+                    futures = {}
+
+                    for task_id, task, resolved_input, logical_task_id, record in stage_batch:
+                        future = stage_pool.submit(
+                            _execute_stage,
+                            workflow_id,
+                            task,
+                            resolved_input,
+                            scheduler_policy,
+                            store,
+                            resilience_config,
+                            discover_workers_fn,
+                            select_worker_fn,
+                            execute_remote_task_fn,
+                            sha256_file,
+                            get_registry_nodes_fn=get_registry_nodes_fn,
+                            membership_poll_seconds=resilience_config.get(
+                                "membership_poll_seconds", 1.0
+                            ),
+                            admission_controller=admission_controller,
+                            admission_config=admission_config,
+                        )
+                        futures[future] = (task_id, record)
+
+                    for future in as_completed(futures):
+                        task_id, record = futures[future]
+
+                        try:
+                            output = future.result()
+                        except Exception as error:
+                            task_states[task_id] = "failed"
+                            record.update({
+                                "status": "failed",
+                                "finished_at": _utc_now(),
+                                "error": str(error),
+                            })
+                            batch_errors.append((task_id, error))
+                        else:
+                            task_results[task_id] = {"output": output}
+                            task_states[task_id] = "completed"
+                            record.update({
+                                "status": "completed",
+                                "finished_at": _utc_now(),
+                            })
+
+                if batch_errors:
+                    failed_ids = [task_id for task_id, _ in batch_errors]
+                    raise RuntimeError(
+                        "Parallel ready-stage batch failed for "
+                        f"{failed_ids}; successful sibling outputs were preserved."
+                    ) from batch_errors[0][1]
 
         workflow_output = resolve_references(
             workflow["output"],

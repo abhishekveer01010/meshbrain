@@ -1,6 +1,7 @@
 
 import re
 import json
+import math
 
 from pathlib import Path
 
@@ -377,6 +378,71 @@ def get_ready_tasks(workflow, task_states=None):
             ready_tasks.append(task_id)
 
     return ready_tasks
+
+
+
+def order_ready_tasks_by_upward_rank(workflow, ready_task_ids, duration_estimates=None):
+    """Order ready DAG tasks by HEFT-inspired upward rank, preserving stable ties."""
+    tasks = {task["id"]: task for task in workflow["tasks"]}
+    duration_estimates = duration_estimates or {}
+    if not isinstance(duration_estimates, dict):
+        raise WorkflowValidationError("Duration estimates must be an object.")
+
+    successors = {task_id: [] for task_id in tasks}
+    original_order = {
+        task["id"]: index for index, task in enumerate(workflow["tasks"])
+    }
+
+    for task in workflow["tasks"]:
+        for dependency in task.get("depends_on", []):
+            if dependency not in successors:
+                raise WorkflowValidationError(
+                    f"Unknown dependency '{dependency}' while ranking tasks."
+                )
+            successors[dependency].append(task["id"])
+
+    ranks = {}
+    visiting = set()
+
+    def rank(task_id):
+        if task_id in ranks:
+            return ranks[task_id]
+        if task_id in visiting:
+            raise WorkflowValidationError(
+                f"Circular dependency detected while ranking '{task_id}'."
+            )
+        if task_id not in tasks:
+            raise WorkflowValidationError(f"Unknown task '{task_id}' while ranking.")
+
+        task = tasks[task_id]
+        estimate = task.get("estimated_duration_seconds")
+        if estimate is None:
+            estimate = duration_estimates.get(task["type"], 1.0)
+
+        if (
+            isinstance(estimate, bool)
+            or not isinstance(estimate, (int, float))
+            or not math.isfinite(float(estimate))
+            or estimate <= 0
+        ):
+            estimate = 1.0
+
+        visiting.add(task_id)
+        downstream = [
+            rank(successor) for successor in successors[task_id]
+        ]
+        visiting.remove(task_id)
+
+        ranks[task_id] = float(estimate) + max(downstream, default=0.0)
+        return ranks[task_id]
+
+    for task_id in ready_task_ids:
+        rank(task_id)
+
+    return sorted(
+        ready_task_ids,
+        key=lambda task_id: (-ranks[task_id], original_order[task_id]),
+    )
 
 
 def resolve_references(value, workflow_inputs, task_results):
