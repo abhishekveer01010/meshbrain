@@ -1,9 +1,9 @@
 # MeshBrain M5 — S6 Concurrent Submission Validation
 
-**Validation date:** 24 November 2026  
-**Implementation baseline:** `fe4b0cd` — `m5-concurrency-admission-code-baseline`  
-**Validation tag:** `m5-s6-live-load-validation`  
-**Branch:** `m3-capability-manifest-executor-registry`  
+**Validation date:** 24 November 2026
+**Implementation baseline:** `fe4b0cd` — `m5-concurrency-admission-code-baseline`
+**Validation tag:** `m5-s6-live-load-validation`
+**Branch:** `m3-capability-manifest-executor-registry`
 **Result:** PASS for submission levels 1, 2, 4 and 8
 
 ## 1. Objective
