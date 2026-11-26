@@ -302,6 +302,7 @@ class AndroidWorkersM3Tests(unittest.TestCase):
             {"temperature": float("nan")},
             {"cache_prompt": 0},
             {"cache_prompt": "false"},
+            {"context_mode": "unknown"},
         ]
         for parameters in invalid_parameters:
             with self.subTest(parameters=parameters):
@@ -311,6 +312,23 @@ class AndroidWorkersM3Tests(unittest.TestCase):
                 self.assertEqual(result[0]["error"]["code"], "INVALID_PARAMETERS")
                 self.assertEqual(result[1], 400)
                 post.assert_not_called()
+
+    def test_oneplus_multimodal_context_mode_uses_uncertainty_aware_prompt(self):
+        task = self._oneplus_summary_task({"context_mode": "multimodal"})
+        with mock.patch.object(self.oneplus, "is_llm_server_healthy", return_value=True), \
+             mock.patch.object(
+                 self.oneplus.requests,
+                 "post",
+                 return_value=self._llama_summary_response(),
+             ) as post:
+            result = self.oneplus.execute_summarization_task(task)
+
+        prompt = post.call_args.kwargs["json"]["messages"][0]["content"]
+        self.assertIn("SUPPLIED EVIDENCE:", prompt)
+        self.assertIn("OCR-extracted text", prompt)
+        self.assertIn("uncertain predictions, not confirmed objects", prompt)
+        self.assertNotIn("Use only information contained in the extracted text.", prompt)
+        self.assertEqual(result["output"]["summary"], "- A short summary.")
 
     def test_oneplus_json_route_dispatches_summarization_through_registry(self):
         task = {

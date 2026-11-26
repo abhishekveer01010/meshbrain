@@ -31,7 +31,7 @@ class MeshBrainM6ParallelTests(unittest.TestCase):
                     "parameters": {},
                 },
                 {
-                    "id": "detect_objects",
+                    "id": "classify_image",
                     "type": "vision",
                     "depends_on": [],
                     "input": {
@@ -42,10 +42,22 @@ class MeshBrainM6ParallelTests(unittest.TestCase):
                 {
                     "id": "summarize_text",
                     "type": "summarize",
-                    "depends_on": ["extract_text", "detect_objects"],
+                    "depends_on": ["extract_text", "classify_image"],
                     "input": {
-                        "text": {"$ref": "tasks.extract_text.output.text"},
-                        "labels": {"$ref": "tasks.detect_objects.output.labels"},
+                        "text": {
+                            "$concat": [
+                                "OCR:\n",
+                                {
+                                    "$truncate": {
+                                        "value": {"$ref": "tasks.extract_text.output.text"},
+                                        "max_chars": 40,
+                                        "suffix": "…",
+                                    }
+                                },
+                                "\nVISION:\n",
+                                {"$ref": "tasks.classify_image.output.prediction_text"},
+                            ]
+                        }
                     },
                     "parameters": {},
                 },
@@ -173,16 +185,10 @@ class MeshBrainM6ParallelTests(unittest.TestCase):
                 if task_type == "ocr":
                     output = {"text": "recognized text"}
                 else:
-                    output = {"labels": ["cat"]}
+                    output = {"prediction_text": "1. cat (70.0%)"}
             else:
                 joined_inputs.append(dict(resolved_input))
-                output = {
-                    "summary": (
-                        resolved_input["text"]
-                        + " | "
-                        + ", ".join(resolved_input["labels"])
-                    )
-                }
+                output = {"summary": resolved_input["text"]}
 
             return self._worker_result(output, kwargs)
 
@@ -190,12 +196,12 @@ class MeshBrainM6ParallelTests(unittest.TestCase):
 
         self.assertEqual(
             result,
-            {"summary": "recognized text | cat"},
+            {"summary": "OCR:\nrecognized text\nVISION:\n1. cat (70.0%)"},
         )
         self.assertEqual(peak[0], 2)
         self.assertEqual(
             joined_inputs,
-            [{"text": "recognized text", "labels": ["cat"]}],
+            [{"text": "OCR:\nrecognized text\nVISION:\n1. cat (70.0%)"}],
         )
 
         store = ResilienceStore(self.root / "data/state/meshbrain.db")
@@ -237,7 +243,7 @@ class MeshBrainM6ParallelTests(unittest.TestCase):
 
         self.assertEqual(workflow_row["status"], "partial")
         self.assertEqual(statuses["extract_text"], "completed")
-        self.assertEqual(statuses["detect_objects"], "failed")
+        self.assertEqual(statuses["classify_image"], "failed")
         self.assertEqual(statuses["summarize_text"], "pending")
 
         connection = sqlite3.connect(self.root / "data/state/meshbrain.db")

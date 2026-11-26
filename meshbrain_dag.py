@@ -42,8 +42,86 @@ def find_references(value, location="$"):
 
             references.append((reference, location))
 
+        elif "$concat" in value:
+            if set(value.keys()) != {"$concat"}:
+                raise WorkflowValidationError(
+                    f"Concatenation at {location} must contain only '$concat'."
+                )
+
+            parts = value["$concat"]
+            if not isinstance(parts, list) or not parts:
+                raise WorkflowValidationError(
+                    f"Concatenation at {location} must contain a non-empty list."
+                )
+
+            for index, part in enumerate(parts):
+                part_location = f"{location}.$concat[{index}]"
+                if isinstance(part, str):
+                    continue
+                if not isinstance(part, dict) or not any(
+                    operator in part for operator in ("$ref", "$concat", "$truncate")
+                ):
+                    raise WorkflowValidationError(
+                        f"Concatenation part at {part_location} must be a string "
+                        "or a supported expression."
+                    )
+                references.extend(find_references(part, part_location))
+
+        elif "$truncate" in value:
+            if set(value.keys()) != {"$truncate"}:
+                raise WorkflowValidationError(
+                    f"Truncation at {location} must contain only '$truncate'."
+                )
+
+            spec = value["$truncate"]
+            if not isinstance(spec, dict) or not {"value", "max_chars"}.issubset(spec):
+                raise WorkflowValidationError(
+                    f"Truncation at {location} requires 'value' and 'max_chars'."
+                )
+            if set(spec.keys()) - {"value", "max_chars", "suffix"}:
+                raise WorkflowValidationError(
+                    f"Truncation at {location} contains unsupported fields."
+                )
+
+            max_chars = spec["max_chars"]
+            if (
+                isinstance(max_chars, bool)
+                or not isinstance(max_chars, int)
+                or max_chars <= 0
+            ):
+                raise WorkflowValidationError(
+                    f"Truncation max_chars at {location} must be a positive integer."
+                )
+
+            suffix = spec.get("suffix", "…[truncated]")
+            if not isinstance(suffix, str) or len(suffix) >= max_chars:
+                raise WorkflowValidationError(
+                    f"Truncation suffix at {location} must be a string shorter than max_chars."
+                )
+
+            truncate_value = spec["value"]
+            if not isinstance(truncate_value, (str, dict)):
+                raise WorkflowValidationError(
+                    f"Truncation value at {location} must be a string or supported expression."
+                )
+            if isinstance(truncate_value, dict):
+                if not any(
+                    operator in truncate_value
+                    for operator in ("$ref", "$concat", "$truncate")
+                ):
+                    raise WorkflowValidationError(
+                        f"Truncation value at {location} must be a supported expression."
+                    )
+                references.extend(
+                    find_references(truncate_value, f"{location}.$truncate.value")
+                )
+
         else:
             for key, child in value.items():
+                if isinstance(key, str) and key.startswith("$"):
+                    raise WorkflowValidationError(
+                        f"Unsupported expression operator '{key}' at {location}."
+                    )
                 references.extend(
                     find_references(child, f"{location}.{key}")
                 )
@@ -471,6 +549,42 @@ def resolve_references(value, workflow_inputs, task_results):
                 current = current[field]
 
             return current
+
+        if "$concat" in value:
+            if set(value.keys()) != {"$concat"} or not isinstance(value["$concat"], list):
+                raise WorkflowValidationError("Invalid $concat expression.")
+            parts = [
+                resolve_references(part, workflow_inputs, task_results)
+                for part in value["$concat"]
+            ]
+            if not all(isinstance(part, str) for part in parts):
+                raise WorkflowValidationError(
+                    "$concat expressions can combine strings only."
+                )
+            return "".join(parts)
+
+        if "$truncate" in value:
+            if set(value.keys()) != {"$truncate"}:
+                raise WorkflowValidationError("Invalid $truncate expression.")
+            spec = value["$truncate"]
+            if not isinstance(spec, dict):
+                raise WorkflowValidationError("Invalid $truncate specification.")
+            max_chars = spec.get("max_chars")
+            suffix = spec.get("suffix", "…[truncated]")
+            if (
+                isinstance(max_chars, bool)
+                or not isinstance(max_chars, int)
+                or max_chars <= 0
+                or not isinstance(suffix, str)
+                or len(suffix) >= max_chars
+            ):
+                raise WorkflowValidationError("Invalid $truncate limits.")
+            resolved = resolve_references(spec.get("value"), workflow_inputs, task_results)
+            if not isinstance(resolved, str):
+                raise WorkflowValidationError("$truncate can operate on strings only.")
+            if len(resolved) <= max_chars:
+                return resolved
+            return resolved[:max_chars - len(suffix)] + suffix
 
         return {
             key: resolve_references(

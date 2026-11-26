@@ -302,6 +302,11 @@ class MobileNetV2Classifier:
                 "confidence": round(float(probabilities[index]), 6),
             })
 
+        prediction_text = "\n".join(
+            f"{item['rank']}. {item['label']} ({item['confidence']:.1%})"
+            for item in predictions
+        )
+
         output = {
             "model_id": MODEL_ID,
             "model_name": MODEL_NAME,
@@ -309,6 +314,7 @@ class MobileNetV2Classifier:
             "image_width": int(original_size[0]),
             "image_height": int(original_size[1]),
             "predictions": predictions,
+            "prediction_text": prediction_text,
         }
         metrics = {
             "preprocessing_time_ms": round(preprocessing_time_ms, 2),

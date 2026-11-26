@@ -335,6 +335,7 @@ class WindowsWorkerM3CapabilityTests(unittest.TestCase):
             {"seed": "42"},
             {"keep_alive": True},
             {"keep_alive": "  "},
+            {"context_mode": "unknown"},
         ]
         for parameters in invalid_parameters:
             with self.subTest(parameters=parameters):
@@ -344,6 +345,22 @@ class WindowsWorkerM3CapabilityTests(unittest.TestCase):
                 self.assertEqual(result[0]["error"]["code"], "INVALID_PARAMETERS")
                 self.assertEqual(result[1], 400)
                 post.assert_not_called()
+
+    def test_multimodal_context_mode_uses_uncertainty_aware_prompt(self):
+        task = self._summary_task({"context_mode": "multimodal"})
+        with mock.patch.object(
+            self.worker.requests,
+            "post",
+            return_value=self._ollama_summary_response(),
+        ) as post:
+            result = self.worker.execute_summarization(task)
+
+        prompt = post.call_args.kwargs["json"]["prompt"]
+        self.assertIn("SUPPLIED EVIDENCE:", prompt)
+        self.assertIn("OCR-extracted text", prompt)
+        self.assertIn("uncertain predictions, not confirmed objects", prompt)
+        self.assertNotIn("Use only information contained in the extracted text.", prompt)
+        self.assertIn("summary", result["output"])
 
     def test_execute_route_dispatches_through_registry(self):
         task = {

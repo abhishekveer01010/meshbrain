@@ -884,6 +884,15 @@ def execute_summarization(task):
             400
         )
 
+    context_mode = parameters.get("context_mode", "text")
+    if context_mode not in ("text", "multimodal"):
+        return error_response(
+            task,
+            "INVALID_PARAMETERS",
+            "context_mode must be 'text' or 'multimodal'.",
+            400
+        )
+
     temperature = parameters.get("temperature", 0.2)
     temperature_value = None
     if isinstance(temperature, (int, float)) and not isinstance(temperature, bool):
@@ -955,16 +964,30 @@ def execute_summarization(task):
     else:
         keep_alive = None
 
-    prompt = (
-        f"Summarize the extracted text below in no more than "
-        f"{max_bullets} concise bullet points.\n"
-        "Identify the main information and preserve its meaning.\n"
-        "Use only information contained in the extracted text.\n"
-        "Do not include these instructions in the summary.\n\n"
-        "EXTRACTED TEXT:\n"
-        + text
-        + "\n\nSUMMARY:\n"
-    )
+    if context_mode == "multimodal":
+        prompt = (
+            f"Summarize the supplied evidence below in no more than "
+            f"{max_bullets} concise bullet points.\n"
+            "Use only the supplied evidence and preserve its meaning.\n"
+            "Distinguish OCR-extracted text from image-classifier predictions.\n"
+            "Treat image-classifier labels as uncertain predictions, not confirmed objects.\n"
+            "Do not invent details or imply that classifications are object detections.\n"
+            "Do not include these instructions in the summary.\n\n"
+            "SUPPLIED EVIDENCE:\n"
+            + text
+            + "\n\nSUMMARY:\n"
+        )
+    else:
+        prompt = (
+            f"Summarize the extracted text below in no more than "
+            f"{max_bullets} concise bullet points.\n"
+            "Identify the main information and preserve its meaning.\n"
+            "Use only information contained in the extracted text.\n"
+            "Do not include these instructions in the summary.\n\n"
+            "EXTRACTED TEXT:\n"
+            + text
+            + "\n\nSUMMARY:\n"
+        )
 
     start = time.perf_counter()
 

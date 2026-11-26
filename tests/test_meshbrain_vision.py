@@ -144,6 +144,8 @@ class MeshBrainVisionTests(unittest.TestCase):
         self.assertGreater(output["predictions"][0]["confidence"], output["predictions"][1]["confidence"])
         self.assertGreaterEqual(output["predictions"][0]["confidence"], 0.0)
         self.assertLessEqual(output["predictions"][0]["confidence"], 1.0)
+        self.assertIn("1. class label 17", output["prediction_text"])
+        self.assertIn("\n2. class label 4", output["prediction_text"])
         self.assertIn("inference_time_ms", metrics)
         self.assertEqual(session.calls[0][0], ["output"])
         self.assertEqual(session.calls[0][1]["input"].shape, (1, 3, 224, 224))
