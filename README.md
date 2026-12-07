@@ -13,8 +13,8 @@ A coordinator-led fabric that runs multi-stage AI workflows (for example OCR, th
 ## Run the tests
 
 ```bash
-pip install flask requests zeroconf psutil pillow numpy pytest
-python -m pytest -q tests
+pip install -r requirements-dev.txt
+python -m pytest -q
 ```
 
 ## Roadmap

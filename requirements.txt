@@ -1,0 +1,5 @@
+# Runtime dependencies for the coordinator, dashboard and Windows worker
+flask>=3.0
+requests>=2.31
+zeroconf>=0.130
+psutil>=5.9
