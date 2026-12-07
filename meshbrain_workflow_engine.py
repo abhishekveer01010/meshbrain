@@ -29,6 +29,7 @@ from meshbrain_dag import (
     get_ready_tasks,
     resolve_references
 )
+from meshbrain_llm import SUPPORTED_LLM_OPERATIONS
 
 
 CONFIG = load_config()
@@ -470,7 +471,8 @@ def validate_worker_response(
     workflow_id,
     task_id,
     task_type,
-    expected_node_id
+    expected_node_id,
+    expected_operation=None
 ):
     try:
         result = response.json()
@@ -508,8 +510,50 @@ def validate_worker_response(
     if not isinstance(result.get("output"), dict):
         raise RuntimeError("Worker output must be an object.")
 
+    if task_type == "summarize":
+        summary = result["output"].get("summary")
+        if not isinstance(summary, str) or not summary.strip():
+            raise RuntimeError(
+                "Worker output summary must be a non-empty string."
+            )
+
+    if task_type == "llm":
+        generated_text = result["output"].get("text")
+        if not isinstance(generated_text, str) or not generated_text.strip():
+            raise RuntimeError(
+                "Worker output text must be a non-empty string."
+            )
+
     if not isinstance(result.get("metrics"), dict):
         raise RuntimeError("Worker metrics must be an object.")
+
+    if task_type == "llm":
+        operation = result["output"].get("operation")
+        if operation not in SUPPORTED_LLM_OPERATIONS:
+            raise RuntimeError("Worker output operation must be a supported generic LLM operation.")
+        if expected_operation is not None and operation != expected_operation:
+            raise RuntimeError(
+                f"Worker output operation mismatch. Expected {expected_operation!r}, received {operation!r}."
+            )
+
+        metrics = result["metrics"]
+        if "output_truncated" in metrics and type(metrics["output_truncated"]) is not bool:
+            raise RuntimeError("Worker metric 'output_truncated' must be a boolean.")
+        finish_reason = metrics.get("finish_reason")
+        if finish_reason is not None and not isinstance(finish_reason, str):
+            raise RuntimeError("Worker metric 'finish_reason' must be a string or null.")
+        for field in ("prompt_tokens", "generated_tokens"):
+            value = metrics.get(field)
+            if value is not None and (type(value) is not int or value < 0):
+                raise RuntimeError(f"Worker metric '{field}' must be a non-negative integer or null.")
+
+        if "output_truncated" in metrics and finish_reason is not None:
+            finish_reason_normalized = finish_reason.strip().lower()
+            finish_reason_indicates_truncation = finish_reason_normalized in {
+                "length", "max_tokens", "token_limit"
+            }
+            if metrics["output_truncated"] != finish_reason_indicates_truncation:
+                raise RuntimeError("Worker truncation flag conflicts with its finish_reason metric.")
 
     return result
 
@@ -593,12 +637,12 @@ def execute_remote_task(
                 timeout=(VISION_TIMEOUT if task_type == "vision" else OCR_TIMEOUT)
             )
 
-    elif task_type == "summarize":
+    elif task_type in {"summarize", "llm"}:
         text = resolved_input.get("text")
 
         if not isinstance(text, str) or not text.strip():
             raise RuntimeError(
-                "Summarization requires non-empty input text."
+                f"{task_type.upper()} requires non-empty input text."
             )
 
         envelope["input"] = {
@@ -628,7 +672,8 @@ def execute_remote_task(
         workflow_id,
         task_id,
         task_type,
-        worker["node_id"]
+        worker["node_id"],
+        expected_operation=(envelope.get("parameters") or {}).get("operation") if task_type == "llm" else None,
     )
     result["_transport_metrics"] = measure_http_payload_bytes(response)
 

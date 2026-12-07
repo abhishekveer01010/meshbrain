@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "terminal": {
+    "use_windows_terminal": true,
+    "tab_open_delay_seconds": 1.0
+  },
+  "coordinator": {
+    "window": "MB-PC",
+    "title": "COORDINATOR",
+    "command": "python coordinator.py",
+    "health_path": "/health",
+    "default_port": 8000,
+    "start_timeout_seconds": 45
+  },
+  "local_worker": {
+    "command": "python windows_worker.py",
+    "ollama_url": "http://127.0.0.1:11434"
+  },
+  "ssh": {
+    "key_path": "~/.ssh/meshbrain_ed25519",
+    "connect_timeout_seconds": 6,
+    "extra_options": [
+      "StrictHostKeyChecking=accept-new",
+      "ServerAliveInterval=15",
+      "ServerAliveCountMax=3"
+    ]
+  },
+  "kinds": {
+    "phone": {
+      "platform": "bash",
+      "default_port": 8022,
+      "remote_dir": "~/meshbrain_worker",
+      "worker_tab": "app.py",
+      "worker_lines": [
+        "command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true",
+        "cd ~/meshbrain_worker",
+        "__mb_py=$(command -v python || command -v python3)\nif [ -z \"$__mb_py\" ]; then\n  echo \"[launcher] ERROR: python not found in Termux (pkg install python)\"\nelse\n  __mb_port=$($__mb_py -c \"import json;print(json.load(open('meshbrain_config.json'))['worker']['port'])\" 2>/dev/null)\n  if [ -n \"$__mb_port\" ] && curl -sf \"http://127.0.0.1:$__mb_port/health\" >/dev/null 2>&1; then\n    echo \"[launcher] A worker is ALREADY answering on port $__mb_port - not starting a second one.\"\n    echo \"[launcher] Stop it with: pkill -f app.py   (if it keeps answering, exit Termux completely and reopen it, then run sshd)\"\n  else\n    $__mb_py app.py\n  fi\nfi"
+      ],
+      "stop_lines": [
+        "pkill -f app.py",
+        "pkill -f llama-server",
+        "echo '[launcher] stop signal sent (app.py / llama-server)'"
+      ]
+    },
+    "pc": {
+      "platform": "powershell",
+      "default_port": 22,
+      "remote_dir": "C:/MeshBrain",
+      "worker_tab": "windows_worker.py",
+      "worker_lines": [
+        "Set-Location C:\\MeshBrain",
+        "python windows_worker.py"
+      ]
+    }
+  },
+  "capabilities": {
+    "ocr": {
+      "description": "Tesseract OCR. Served by app.py itself; no separate process.",
+      "tasks": [
+        "ocr"
+      ]
+    },
+    "llm": {
+      "description": "llama.cpp server on the phone. app.py waits for it before starting.",
+      "tab": "llmserver",
+      "lines": [
+        "cd ~/dev/llm/llama.cpp",
+        "command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true",
+        "LD_LIBRARY_PATH=\"/vendor/lib64:$PREFIX/lib\" ./build-opencl/bin/llama-server --model \"$HOME/models/qwen2.5-1.5b/qwen2.5-1.5b-instruct-q4_k_m.gguf\" --host 127.0.0.1 --port 8080 --device none --threads 6 --threads-batch 6 --ctx-size 1024"
+      ],
+      "ready_check": "curl -sf http://127.0.0.1:8080/health >/dev/null",
+      "ready_timeout_seconds": 240,
+      "tasks": [
+        "summarize"
+      ],
+      "stop_hint": "pkill -f llama-server"
+    }
+  },
+  "verify": {
+    "timeout_seconds": 90,
+    "poll_seconds": 3
+  }
+}

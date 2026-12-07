@@ -150,12 +150,12 @@ class AndroidWorkersM3Tests(unittest.TestCase):
             require_m3=True,
         )
         self.assertEqual(validated["protocol_version"], "1.0")
-        self.assertEqual(set(validated["tasks"]), {"ocr", "summarize"})
+        self.assertEqual(set(validated["tasks"]), {"ocr", "summarize", "llm"})
         self.assertIn("ocr", validated["engines"])
         self.assertIn("summarize", validated["engines"])
         self.assertEqual(
             set(validated["manifest"]["executors"]),
-            {"ocr", "summarize"},
+            {"ocr", "summarize", "llm"},
         )
         model = validated["runtime_profile"]["models"]["summary_model"]
         self.assertTrue(model["available"])
@@ -228,7 +228,7 @@ class AndroidWorkersM3Tests(unittest.TestCase):
         self.assertIsNone(measurements["battery_percent"]["value"])
 
     def test_oneplus_registry_declares_transport_specific_executors(self):
-        self.assertEqual(self.oneplus.EXECUTOR_REGISTRY.task_types(), ["ocr", "summarize"])
+        self.assertEqual(self.oneplus.EXECUTOR_REGISTRY.task_types(), ["ocr", "summarize", "llm"])
         self.assertEqual(
             self.oneplus.EXECUTOR_REGISTRY.get("ocr").transport,
             "multipart/form-data",

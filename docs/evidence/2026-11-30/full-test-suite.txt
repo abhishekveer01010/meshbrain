@@ -1,0 +1,40 @@
+﻿**********************
+Windows PowerShell transcript start
+Start time: 20261130014007
+Username: ABHISHEK\abhis
+RunAs User: ABHISHEK\abhis
+Configuration Name: 
+Machine: ABHISHEK (Microsoft Windows NT 10.0.26300.0)
+Host Application: C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe
+Process ID: 21676
+PSVersion: 5.1.26100.9818
+PSEdition: Desktop
+PSCompatibleVersions: 1.0, 2.0, 3.0, 4.0, 5.0, 5.1.26100.9818
+BuildVersion: 10.0.26100.9818
+CLRVersion: 4.0.30319.42000
+WSManStackVersion: 3.0
+PSRemotingProtocolVersion: 2.3
+SerializationVersion: 1.1.0.1
+**********************
+Transcript started, output file is .\docs\evidence\2026-11-30\full-test-suite.txt
+PS C:\MeshBrain> python -m pytest -q .\tests
+..........uuuuuu....................................................uuuu..uuu.uuu............................... [ 27%]
+............................................................................uuuuuu.............................. [ 58%]
+.........................................uuu..uuu............................................................... [ 89%]
+....uuuuuu................uuuu..............uuuuuuuuuuu...                                                       [100%]
+================================================== warnings summary ===================================================
+tests/test_meshbrain_scheduler_integration.py::test_policy
+  C:\Users\abhis\AppData\Local\Programs\Python\Python313\Lib\site-packages\_pytest\python.py:191: PytestReturnNotNoneWar
+ning: Test functions should return None, but tests/test_meshbrain_scheduler_integration.py::test_policy returned <class
+'dict'>.
+  Did you mean to use `assert` instead of `return`?
+  See https://docs.pytest.org/en/stable/how-to/assert.html#return-not-none for more information.
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+345 passed, 1 warning, 49 subtests passed in 12.28s
+PS C:\MeshBrain> Stop-Transcript
+**********************
+Windows PowerShell transcript end
+End time: 20261130014023
+**********************

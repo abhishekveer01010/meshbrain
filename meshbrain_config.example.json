@@ -1,0 +1,46 @@
+{
+  "cluster": {
+    "coordinator_url": "auto",
+    "api_token": "REPLACE_WITH_YOUR_TOKEN"
+  },
+  "coordinator": {
+    "host": "0.0.0.0",
+    "port": 8000,
+    "heartbeat_timeout_seconds": 15
+  },
+  "worker": {
+    "enabled": true,
+    "node_id": "windows-llm-01",
+    "port": 5002,
+    "advertise_host": "auto"
+  },
+  "llm": {
+    "base_url": "http://127.0.0.1:11434",
+    "model": "qwen2.5:1.5b-instruct"
+  },
+  "workflow": {
+    "image_path": "C:\\MeshBrain\\meshbrain_ocr_test.jpg"
+  },
+  "ocr": {
+    "engine": "tesseract",
+    "executable": "tesseract",
+    "language": "eng",
+    "page_segmentation_mode": 6,
+    "max_image_size_mb": 8,
+    "timeout_seconds": 60
+  },
+  "resilience": {
+    "lease_factor": 1.5,
+    "lease_min_seconds": 30,
+    "lease_max_seconds": 600,
+    "max_attempts": 3,
+    "max_busy_deferrals": 8,
+    "busy_backoff_seconds": 2,
+    "supervisor_poll_seconds": 0.1,
+    "fallback_execution_seconds": {
+      "ocr": 120,
+      "summarize": 300,
+      "default": 60
+    }
+  }
+}

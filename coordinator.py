@@ -16,6 +16,7 @@ from meshbrain_coordinator_membership import (
     CoordinatorMembership,
     MembershipError,
 )
+from meshbrain_dashboard import register_dashboard
 
 
 app = Flask(__name__)
@@ -297,6 +298,12 @@ def heartbeat():
 @app.get("/nodes")
 def list_nodes():
     return jsonify(membership_registry.snapshot())
+
+register_dashboard(
+    app,
+    nodes_snapshot=membership_registry.snapshot,
+    coordinator_file=__file__,
+)
 
 
 if __name__ == "__main__":

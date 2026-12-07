@@ -170,11 +170,12 @@ class WindowsWorkerM3CapabilityTests(unittest.TestCase):
         self.assertEqual(validated["node_id"], "windows-m3-test")
         self.assertIn("ocr", validated["engines"])
         self.assertIn("summarize", validated["engines"])
+        self.assertIn("llm", validated["engines"])
         self.assertIn("vision", validated["engines"])
-        self.assertEqual(set(validated["tasks"]), {"ocr", "summarize"})
+        self.assertEqual(set(validated["tasks"]), {"ocr", "summarize", "llm"})
         self.assertEqual(
             set(validated["manifest"]["executors"]),
-            {"ocr", "summarize", "vision"},
+            {"ocr", "summarize", "llm", "vision"},
         )
         self.assertFalse(validated["runtime_profile"]["executors"]["vision"]["available"])
         model_state = validated["runtime_profile"]["models"]["summary_model"]
@@ -194,6 +195,7 @@ class WindowsWorkerM3CapabilityTests(unittest.TestCase):
 
         self.assertEqual(document["tasks"], ["ocr"])
         self.assertIn("summarize", document["manifest"]["executors"])
+        self.assertIn("llm", document["manifest"]["executors"])
         self.assertIn("vision", document["manifest"]["executors"])
         model_state = document["runtime_profile"]["models"]["summary_model"]
         self.assertFalse(model_state["available"])
@@ -219,6 +221,7 @@ class WindowsWorkerM3CapabilityTests(unittest.TestCase):
         self.assertFalse(model_state["loaded"])
         self.assertIsNone(model_state["warm"])
         self.assertIn("summarize", document["tasks"])
+        self.assertIn("llm", document["tasks"])
 
     def test_unreachable_ollama_withdraws_summarization(self):
         patcher, _ = self._mock_ollama(
@@ -472,12 +475,119 @@ class WindowsWorkerM3CapabilityTests(unittest.TestCase):
     def test_executor_registry_is_the_dispatch_source_and_legacy_mapping_is_preserved(self):
         self.assertEqual(
             self.worker.EXECUTOR_REGISTRY.task_types(),
-            ["ocr", "summarize", "vision"],
+            ["ocr", "summarize", "llm", "vision"],
         )
         self.assertTrue(self.worker.EXECUTOR_REGISTRY.supports("ocr"))
         self.assertTrue(self.worker.EXECUTOR_REGISTRY.supports("summarize"))
+        self.assertTrue(self.worker.EXECUTOR_REGISTRY.supports("llm"))
         self.assertTrue(self.worker.EXECUTOR_REGISTRY.supports("vision"))
-        self.assertEqual(set(self.worker.EXECUTORS), {"ocr", "summarize", "vision"})
+        self.assertEqual(set(self.worker.EXECUTORS), {"ocr", "summarize", "llm", "vision"})
+
+    def _llm_task(self, parameters=None, text="Write a Python function that adds two numbers."):
+        self.worker.request.is_json = True
+        return {
+            "protocol_version": "1.0",
+            "workflow_id": "workflow-llm-adapter-test",
+            "task_id": "llm-adapter-test",
+            "task_type": "llm",
+            "input": {"text": text},
+            "parameters": {"operation": "code", "language": "python", "max_tokens": 96} if parameters is None else parameters,
+        }
+
+    def test_generic_llm_executor_returns_typed_text_and_generation_metrics(self):
+        task = self._llm_task()
+        fake_response = _FakeResponse({
+            "response": "```python\ndef add(a, b):\n    return a + b\n```",
+            "done_reason": "stop",
+            "prompt_eval_count": 35,
+            "eval_count": 22,
+            "prompt_eval_duration": 1000000,
+            "eval_duration": 2000000,
+        })
+        with mock.patch.object(self.worker.requests, "post", return_value=fake_response) as post:
+            result = self.worker.execute_llm(task)
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["model"], self.worker.MODEL_NAME)
+        self.assertEqual(payload["options"]["num_predict"], 96)
+        self.assertIn("Python", payload["prompt"])
+        self.assertEqual(result["task_type"], "llm")
+        self.assertEqual(result["output"]["operation"], "code")
+        self.assertIn("def add", result["output"]["text"])
+        self.assertEqual(result["metrics"]["finish_reason"], "stop")
+        self.assertFalse(result["metrics"]["output_truncated"])
+
+    def test_generic_llm_executor_marks_length_finish_as_truncated(self):
+        task = self._llm_task({"operation": "code", "language": "python", "max_tokens": 512})
+        fake_response = _FakeResponse({
+            "response": "```python\ndef unfinished():\n    return 1",
+            "done_reason": "length",
+            "prompt_eval_count": 140,
+            "eval_count": 512,
+            "prompt_eval_duration": 1_000_000,
+            "eval_duration": 2_000_000,
+        })
+        with mock.patch.object(self.worker.requests, "post", return_value=fake_response):
+            result = self.worker.execute_llm(task)
+        self.assertEqual(result["metrics"]["finish_reason"], "length")
+        self.assertTrue(result["metrics"]["output_truncated"])
+        self.assertEqual(result["metrics"]["generated_tokens"], 512)
+
+    def test_generic_llm_executor_rejects_non_object_model_response(self):
+        task = self._llm_task()
+        with mock.patch.object(self.worker.requests, "post", return_value=_FakeResponse(["not", "an", "object"])):
+            payload, status = self.worker.execute_llm(task)
+        self.assertEqual(status, 502)
+        self.assertEqual(payload["error"]["code"], "INVALID_MODEL_RESPONSE")
+
+    def test_generic_llm_executor_distinguishes_malformed_from_empty_text(self):
+        task = self._llm_task()
+        with mock.patch.object(self.worker.requests, "post", return_value=_FakeResponse({"response": 123})):
+            payload, status = self.worker.execute_llm(task)
+        self.assertEqual(status, 502)
+        self.assertEqual(payload["error"]["code"], "INVALID_MODEL_RESPONSE")
+
+        with mock.patch.object(self.worker.requests, "post", return_value=_FakeResponse({"response": "  "})):
+            payload, status = self.worker.execute_llm(task)
+        self.assertEqual(status, 502)
+        self.assertEqual(payload["error"]["code"], "EMPTY_MODEL_RESPONSE")
+
+    def test_generic_llm_executor_rejects_malformed_generation_metadata(self):
+        task = self._llm_task()
+        malformed_results = (
+            {"response": "answer", "done_reason": 7},
+            {"response": "answer", "eval_count": "512"},
+            {"response": "answer", "prompt_eval_duration": float("nan")},
+            {"response": "answer", "eval_duration": -1},
+        )
+        for result in malformed_results:
+            with self.subTest(result=result):
+                with mock.patch.object(self.worker.requests, "post", return_value=_FakeResponse(result)):
+                    payload, status = self.worker.execute_llm(task)
+                self.assertEqual(status, 502)
+                self.assertEqual(payload["error"]["code"], "INVALID_MODEL_RESPONSE")
+
+    def test_generic_llm_rejects_unsupported_operation_before_model_call(self):
+        task = self._llm_task({"operation": "arbitrary_execution"})
+        with mock.patch.object(self.worker.requests, "post") as post:
+            payload, status = self.worker.execute_llm(task)
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "UNSUPPORTED_LLM_OPERATION")
+        post.assert_not_called()
+
+    def test_generic_llm_rejects_empty_model_output(self):
+        task = self._llm_task()
+        with mock.patch.object(self.worker.requests, "post", return_value=_FakeResponse({"response": "   "})):
+            payload, status = self.worker.execute_llm(task)
+        self.assertEqual(status, 502)
+        self.assertEqual(payload["error"]["code"], "EMPTY_MODEL_RESPONSE")
+
+    def test_generic_llm_is_not_advertised_when_ollama_model_is_missing(self):
+        patcher, _ = self._mock_ollama(installed=False)
+        with patcher:
+            document = self.worker.build_capabilities()
+        self.assertNotIn("llm", document["tasks"])
+        self.assertIn("llm", document["manifest"]["executors"])
+        self.assertFalse(document["runtime_profile"]["executors"]["llm"]["available"])
 
 
 if __name__ == "__main__":

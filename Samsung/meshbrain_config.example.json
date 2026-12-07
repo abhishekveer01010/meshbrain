@@ -1,0 +1,18 @@
+{
+  "cluster": {
+    "coordinator_url": "auto",
+    "api_token": "REPLACE_WITH_YOUR_TOKEN"
+  },
+  "worker": {
+    "enabled": true,
+    "node_id": "android-ocr-02",
+    "port": 5001,
+    "advertise_host": "auto"
+  },
+  "ocr": {
+    "engine": "tesseract",
+    "language": "eng",
+    "page_segmentation_mode": 6,
+    "max_image_size_mb": 8
+  }
+}

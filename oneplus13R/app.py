@@ -23,6 +23,7 @@ from meshbrain_capabilities import (
     validate_capability_document,
 )
 from meshbrain_executor_registry import ExecutorRegistry, ExecutorSpec
+from meshbrain_llm import build_llm_prompt, LLMTaskValidationError
 
 
 app = Flask(__name__)
@@ -49,6 +50,9 @@ LLM_CONTEXT_TOKENS = 1024
 LLM_MAX_INPUT_CHARACTERS = 2200
 LLM_DEFAULT_MAX_TOKENS = 128
 LLM_MAX_OUTPUT_TOKENS = 256
+GENERIC_LLM_MAX_INPUT_CHARACTERS = 1800
+GENERIC_LLM_MAX_OUTPUT_TOKENS = 256
+GENERIC_LLM_DEFAULT_OUTPUT_TOKENS = 128
 LLM_CONNECT_TIMEOUT_SECONDS = 3
 LLM_READ_TIMEOUT_SECONDS = 180
 LLM_HEALTH_CACHE_SECONDS = 3
@@ -508,6 +512,12 @@ def build_capabilities(force_llm_refresh=False):
                 "sampled_at": llm_state["sampled_at"],
                 "reason": llm_state["reason"],
             },
+            "llm": {
+                "available": llm_state["available"],
+                "status": "ready" if llm_state["available"] else "unavailable",
+                "sampled_at": llm_state["sampled_at"],
+                "reason": llm_state["reason"],
+            },
         },
         "models": {
             "summary_model": {
@@ -538,6 +548,17 @@ def build_capabilities(force_llm_refresh=False):
             "context_tokens": LLM_CONTEXT_TOKENS,
             "input_type": "text",
             "output_type": "summary",
+        }
+        engines["llm"] = {
+            "runtime": "llama.cpp",
+            "model": LLM_MODEL_NAME,
+            "backend": LLM_BACKEND,
+            "context_tokens": LLM_CONTEXT_TOKENS,
+            "operations": ["chat", "code", "document_qa"],
+            "max_input_characters": GENERIC_LLM_MAX_INPUT_CHARACTERS,
+            "max_output_tokens": GENERIC_LLM_MAX_OUTPUT_TOKENS,
+            "input_type": "text",
+            "output_type": "text",
         }
 
     document = {
@@ -871,6 +892,203 @@ def execute_summarization_task(task):
     })
 
 
+
+def execute_generic_llm_task(task):
+    """Run a bounded generic chat/code/document-Q&A request on the local llama.cpp model."""
+    task_input = task.get("input", {})
+    parameters = task.get("parameters", {})
+
+    if not isinstance(task_input, dict) or not isinstance(parameters, dict):
+        return error_response(
+            task,
+            "INVALID_LLM_INPUT",
+            "Generic LLM input and parameters must be JSON objects.",
+            400,
+        )
+
+    text = task_input.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return error_response(
+            task,
+            "INVALID_LLM_INPUT",
+            "A non-empty input.text value is required.",
+            400,
+        )
+    if len(text) > GENERIC_LLM_MAX_INPUT_CHARACTERS:
+        return error_response(
+            task,
+            "LLM_INPUT_TOO_LARGE_FOR_ANDROID",
+            f"OnePlus generic LLM input is limited to {GENERIC_LLM_MAX_INPUT_CHARACTERS} characters.",
+            413,
+        )
+
+    try:
+        prompt, operation = build_llm_prompt(task_input, parameters)
+    except LLMTaskValidationError as error:
+        return error_response(task, error.code, str(error), 400)
+
+    requested_max_tokens = parameters.get(
+        "max_tokens", GENERIC_LLM_DEFAULT_OUTPUT_TOKENS
+    )
+    if (
+        not isinstance(requested_max_tokens, int)
+        or isinstance(requested_max_tokens, bool)
+        or not 16 <= requested_max_tokens <= 512
+    ):
+        return error_response(
+            task,
+            "INVALID_LLM_PARAMETERS",
+            "max_tokens must be an integer between 16 and 512.",
+            400,
+        )
+
+    # The Android model uses a 1024-token context. Respect the dashboard's
+    # common 384/512-token request contract while bounding this worker to 256.
+    effective_max_tokens = min(
+        requested_max_tokens, GENERIC_LLM_MAX_OUTPUT_TOKENS
+    )
+
+    temperature = parameters.get("temperature", 0.2)
+    if (
+        not isinstance(temperature, (int, float))
+        or isinstance(temperature, bool)
+        or not math.isfinite(float(temperature))
+        or not 0.0 <= float(temperature) <= 1.5
+    ):
+        return error_response(
+            task,
+            "INVALID_LLM_PARAMETERS",
+            "temperature must be a finite number between 0 and 1.5.",
+            400,
+        )
+
+    seed = parameters.get("seed")
+    if seed is not None and (
+        not isinstance(seed, int) or isinstance(seed, bool)
+    ):
+        return error_response(
+            task,
+            "INVALID_LLM_PARAMETERS",
+            "seed must be an integer when provided.",
+            400,
+        )
+
+    if not is_llm_server_healthy(force_refresh=True):
+        return error_response(
+            task,
+            "MODEL_UNAVAILABLE",
+            "The local llama.cpp server is not healthy.",
+            503,
+        )
+
+    start = time.perf_counter()
+    payload = {
+        "model": LLM_MODEL_NAME,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": float(temperature),
+        "max_tokens": effective_max_tokens,
+        "stream": False,
+    }
+    if seed is not None:
+        payload["seed"] = seed
+
+    try:
+        response = requests.post(
+            f"{LLM_SERVER_URL}/v1/chat/completions",
+            json=payload,
+            timeout=(LLM_CONNECT_TIMEOUT_SECONDS, LLM_READ_TIMEOUT_SECONDS),
+        )
+        response.raise_for_status()
+        model_result = response.json()
+    except requests.Timeout:
+        return error_response(
+            task,
+            "MODEL_TIMEOUT",
+            "The local llama.cpp server did not complete the request in time.",
+            504,
+        )
+    except requests.RequestException:
+        return error_response(
+            task,
+            "MODEL_UNAVAILABLE",
+            "The local llama.cpp server request failed.",
+            502,
+        )
+    except ValueError:
+        return error_response(
+            task,
+            "INVALID_MODEL_RESPONSE",
+            "The local llama.cpp server returned invalid JSON.",
+            502,
+        )
+
+    if not isinstance(model_result, dict):
+        return error_response(
+            task,
+            "INVALID_MODEL_RESPONSE",
+            "The local llama.cpp server returned an invalid response object.",
+            502,
+        )
+
+    choices = model_result.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return error_response(
+            task,
+            "INVALID_MODEL_RESPONSE",
+            "The local llama.cpp server returned no completion choices.",
+            502,
+        )
+
+    message = choices[0].get("message", {})
+    generated_text = message.get("content", "") if isinstance(message, dict) else ""
+    if not isinstance(generated_text, str) or not generated_text.strip():
+        return error_response(
+            task,
+            "EMPTY_MODEL_RESPONSE",
+            "The local model returned an empty response.",
+            502,
+        )
+
+    timings = model_result.get("timings", {})
+    usage = model_result.get("usage", {})
+    if not isinstance(timings, dict):
+        timings = {}
+    if not isinstance(usage, dict):
+        usage = {}
+
+    finish_reason = choices[0].get("finish_reason")
+    generated_tokens = usage.get("completion_tokens", timings.get("predicted_n"))
+    return jsonify({
+        "protocol_version": "1.0",
+        "workflow_id": task["workflow_id"],
+        "task_id": task["task_id"],
+        "node_id": NODE_ID,
+        "task_type": "llm",
+        "status": "completed",
+        "output": {
+            "text": generated_text.strip(),
+            "operation": operation,
+        },
+        "metrics": {
+            "execution_time_ms": round((time.perf_counter() - start) * 1000, 2),
+            "llm_runtime": "llama.cpp",
+            "llm_model": LLM_MODEL_NAME,
+            "llm_backend": LLM_BACKEND,
+            "prompt_tokens": usage.get("prompt_tokens"),
+            "generated_tokens": generated_tokens,
+            "generation_time_ms": timings.get("predicted_ms"),
+            "finish_reason": finish_reason,
+            "requested_max_tokens": requested_max_tokens,
+            "effective_max_tokens": effective_max_tokens,
+            "output_truncated": finish_reason in {"length", "max_tokens", "token_limit"},
+            "worker_cpu_time_seconds": None,
+            "worker_cpu_measurement_valid": False,
+            "worker_cpu_measurement_source": "not_measured",
+            "worker_cpu_measurement_scope": "llama-server is a separate process; worker os.times() does not account for it",
+        },
+    })
+
+
 def execute_ocr_task(task):
     workflow_id = task.get("workflow_id")
     task_id = task.get("task_id")
@@ -1114,6 +1332,23 @@ EXECUTOR_REGISTRY.register(ExecutorSpec(
     handler=execute_summarization_task,
     resource_requirements={"memory_min_mb": None, "logical_cores_min": None, "gpu_required": False if str(LLM_BACKEND).strip().upper() == "CPU" else None},
 ))
+EXECUTOR_REGISTRY.register(ExecutorSpec(
+    task_type="llm",
+    executor_id="llama_cpp_generic_llm",
+    version="1.0.0",
+    transport="application/json",
+    input_contract={"type": "text", "max_characters": GENERIC_LLM_MAX_INPUT_CHARACTERS},
+    output_contract={"type": "text"},
+    runtime={
+        "name": "llama.cpp",
+        "model_id": "summary_model",
+        "backend": LLM_BACKEND,
+        "operations": ["chat", "code", "document_qa"],
+        "max_output_tokens": GENERIC_LLM_MAX_OUTPUT_TOKENS,
+    },
+    handler=execute_generic_llm_task,
+    resource_requirements={"memory_min_mb": None, "logical_cores_min": None, "gpu_required": False if str(LLM_BACKEND).strip().upper() == "CPU" else None},
+))
 
 
 @app.post("/execute")
@@ -1151,11 +1386,12 @@ def execute():
                     400
                 )
 
-        if task.get("task_type") != "summarize":
+        task_type = task.get("task_type")
+        if task_type not in {"summarize", "llm"}:
             return error_response(
                 task,
                 "UNSUPPORTED_TASK",
-                "JSON requests support the summarize task. OCR requires multipart/form-data.",
+                "JSON requests support summarize and llm tasks. OCR requires multipart/form-data.",
                 415
             )
 
@@ -1184,7 +1420,7 @@ def execute():
             )
 
         try:
-            return EXECUTOR_REGISTRY.dispatch("summarize", task)
+            return EXECUTOR_REGISTRY.dispatch(task_type, task)
         finally:
             task_slots.release()
 

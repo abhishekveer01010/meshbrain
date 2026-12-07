@@ -1,9 +1,10 @@
+import os
 
 from pathlib import Path
 import requests
 
 WORKER_URL = "http://10.191.53.99:5001/execute"
-API_TOKEN = "REDACTED-TEST-TOKEN"
+API_TOKEN = os.environ.get("MESHBRAIN_TOKEN", "")
 IMAGE_PATH = Path(r"C:\MeshBrain\meshbrain_ocr_test.jpg")
 
 if not IMAGE_PATH.exists():

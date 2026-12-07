@@ -66,7 +66,7 @@ class MembershipStoreFenceTests(unittest.TestCase):
         self.assertTrue(persisted["accepted"])
         self.assertEqual(self.store.get_stage(self.logical_id)["status"], "completed")
 
-    def test_attempt_schema_is_unchanged(self):
+    def test_attempt_schema_has_additive_worker_metrics_column(self):
         with self.store._db() as connection:
             columns = {
                 row["name"]
@@ -79,6 +79,7 @@ class MembershipStoreFenceTests(unittest.TestCase):
                 "node_incarnation", "status", "lease_expires_at", "dispatched_at",
                 "finished_at", "error_code", "result_sha256", "accepted",
                 "execution_ms", "roundtrip_ms", "consistency", "decision_json",
+                "worker_metrics_json",
             },
         )
 

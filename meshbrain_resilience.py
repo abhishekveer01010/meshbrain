@@ -206,6 +206,7 @@ class ResilienceStore:
                     roundtrip_ms REAL,
                     consistency TEXT,
                     decision_json TEXT,
+                    worker_metrics_json TEXT,
                     FOREIGN KEY(logical_task_id) REFERENCES stages(logical_task_id)
                 );
 
@@ -225,6 +226,7 @@ class ResilienceStore:
                 "roundtrip_ms": "REAL",
                 "consistency": "TEXT",
                 "decision_json": "TEXT",
+                "worker_metrics_json": "TEXT",
             }
             for column_name, column_type in additive_columns.items():
                 if column_name not in attempt_columns:
@@ -391,9 +393,10 @@ class ResilienceStore:
                 (_utc_now(), workflow_id),
             )
 
-    def complete_attempt(self, attempt_id, logical_task_id, output, execution_ms, roundtrip_ms):
+    def complete_attempt(self, attempt_id, logical_task_id, output, execution_ms, roundtrip_ms, worker_metrics=None):
         encoded = _stable_json(output)
         digest = _sha256_text(encoded)
+        metrics_encoded = _stable_json(worker_metrics) if isinstance(worker_metrics, dict) else None
         now = _utc_now()
         estimated_rtt_ms = (
             max(0.0, float(roundtrip_ms) - float(execution_ms))
@@ -413,9 +416,9 @@ class ResilienceStore:
                 connection.execute(
                     """UPDATE attempts SET status = 'expired', accepted = 0,
                        result_sha256 = ?, execution_ms = ?, roundtrip_ms = ?,
-                       consistency = 'stale_membership', finished_at = ?
+                       worker_metrics_json = ?, consistency = 'stale_membership', finished_at = ?
                        WHERE attempt_id = ? AND accepted = 0""",
-                    (digest, execution_ms, estimated_rtt_ms, now, attempt_id),
+                    (digest, execution_ms, estimated_rtt_ms, metrics_encoded, now, attempt_id),
                 )
                 connection.commit()
                 return {
@@ -435,8 +438,8 @@ class ResilienceStore:
                 connection.execute(
                     """UPDATE attempts SET status = 'completed', accepted = 1,
                        result_sha256 = ?, execution_ms = ?, roundtrip_ms = ?,
-                       finished_at = ? WHERE attempt_id = ?""",
-                    (digest, execution_ms, estimated_rtt_ms, now, attempt_id),
+                       worker_metrics_json = ?, finished_at = ? WHERE attempt_id = ?""",
+                    (digest, execution_ms, estimated_rtt_ms, metrics_encoded, now, attempt_id),
                 )
                 connection.commit()
                 return {"accepted": True, "sha256": digest, "consistency": "winner"}
@@ -449,8 +452,8 @@ class ResilienceStore:
             connection.execute(
                 """UPDATE attempts SET status = 'superseded', accepted = 0,
                    result_sha256 = ?, execution_ms = ?, roundtrip_ms = ?,
-                   consistency = ?, finished_at = ? WHERE attempt_id = ?""",
-                (digest, execution_ms, estimated_rtt_ms, consistency, now, attempt_id),
+                   worker_metrics_json = ?, consistency = ?, finished_at = ? WHERE attempt_id = ?""",
+                (digest, execution_ms, estimated_rtt_ms, metrics_encoded, consistency, now, attempt_id),
             )
             connection.commit()
             return {"accepted": False, "sha256": digest, "consistency": consistency}
@@ -531,6 +534,70 @@ def _workload_hash(task_type, resolved_input, sha256_file):
     return None
 
 
+def filter_workers_by_task_contract(eligible_workers, task, resolved_input):
+    """Filter M3 LLM workers by declared operation and text-size limits.
+
+    Older workers without a typed executor contract remain eligible for
+    backward compatibility. This prevents a small-context mobile LLM from
+    receiving a large document-consolidation prompt that exceeds its declared
+    input limit.
+    """
+    if not isinstance(task, dict) or task.get("type") != "llm":
+        return list(eligible_workers), []
+
+    parameters = task.get("parameters", {})
+    parameters = parameters if isinstance(parameters, dict) else {}
+    operation = parameters.get("operation")
+    text_value = resolved_input.get("text") if isinstance(resolved_input, dict) else None
+    text_length = len(text_value) if isinstance(text_value, str) else None
+
+    compatible = []
+    excluded = []
+    for worker in eligible_workers:
+        capabilities = worker.get("capabilities", {})
+        if not isinstance(capabilities, dict):
+            compatible.append(worker)
+            continue
+        manifest = capabilities.get("manifest", {})
+        executors = manifest.get("executors", {}) if isinstance(manifest, dict) else {}
+        executor = executors.get("llm") if isinstance(executors, dict) else None
+        if not isinstance(executor, dict):
+            compatible.append(worker)
+            continue
+
+        runtime = executor.get("runtime", {})
+        runtime = runtime if isinstance(runtime, dict) else {}
+        operations = runtime.get("operations")
+        if (
+            operation is not None
+            and isinstance(operations, list)
+            and operations
+            and operation not in operations
+        ):
+            excluded.append((worker.get("node_id", "unknown"), "operation_not_supported"))
+            continue
+
+        input_contract = executor.get("input", {})
+        input_contract = input_contract if isinstance(input_contract, dict) else {}
+        max_characters = input_contract.get("max_characters")
+        if (
+            text_length is not None
+            and isinstance(max_characters, int)
+            and not isinstance(max_characters, bool)
+            and max_characters > 0
+            and text_length > max_characters
+        ):
+            excluded.append((
+                worker.get("node_id", "unknown"),
+                f"input_too_large:{text_length}>{max_characters}",
+            ))
+            continue
+
+        compatible.append(worker)
+
+    return compatible, excluded
+
+
 def _execute_stage(
     workflow_id,
     task,
@@ -571,13 +638,24 @@ def _execute_stage(
             discovery_error = ""
 
         eligible = [node for node in eligible if node.get("node_id") not in excluded_nodes]
+        contract_exclusions = []
+        if task.get("type") == "llm" and eligible:
+            eligible, contract_exclusions = filter_workers_by_task_contract(
+                eligible, task, resolved_input
+            )
+            for excluded_node, reason in contract_exclusions:
+                print(
+                    f"[M3] Excluded {excluded_node} from LLM stage "
+                    f"'{task.get('id')}' ({reason})."
+                )
         if not eligible:
             if busy_deferrals and busy_deferrals <= max_busy_deferrals:
                 time.sleep(busy_backoff)
                 continue
             message = discovery_error or (
                 f"No eligible replacement remains for stage '{task['id']}'. "
-                f"Excluded nodes: {sorted(excluded_nodes)}"
+                f"Excluded nodes: {sorted(excluded_nodes)}; "
+                f"contract exclusions: {contract_exclusions}"
             )
             store.fail_stage(logical_task_id)
             raise RuntimeError(message)
@@ -738,6 +816,7 @@ def _execute_stage(
                     result["output"],
                     float(execution_ms) if isinstance(execution_ms, (int, float)) else None,
                     float(roundtrip_ms),
+                    worker_metrics=worker_metrics,
                 )
                 attempt_outcome.update({
                     "kind": (
@@ -895,6 +974,17 @@ def _execute_stage(
     )
 
 
+def _synchronized_worker_selector(select_worker_fn):
+    """Serialize scheduler read/modify/write selection across parallel DAG branches."""
+    selection_lock = threading.Lock()
+
+    def select_worker(*args, **kwargs):
+        with selection_lock:
+            return select_worker_fn(*args, **kwargs)
+
+    return select_worker
+
+
 def run_resilient_workflow(
     workflow_path,
     supplied_inputs,
@@ -925,14 +1015,6 @@ def run_resilient_workflow(
         reservation_ttl_seconds=float(admission_config.get("reservation_ttl_seconds", 60.0)),
     )
 
-    max_parallel_stages = resilience_config.get("max_parallel_stages", 4)
-    if (
-        isinstance(max_parallel_stages, bool)
-        or not isinstance(max_parallel_stages, int)
-        or max_parallel_stages < 1
-    ):
-        raise ValueError("resilience.max_parallel_stages must be a positive integer.")
-
     duration_estimates = dict(
         resilience_config.get("fallback_execution_seconds", {})
     )
@@ -960,6 +1042,27 @@ def run_resilient_workflow(
         validate_workflow_inputs_fn(workflow, supplied_inputs)
         workflow_id = f"workflow-{uuid.uuid4().hex[:16]}"
         store.create_workflow(workflow_id, workflow, supplied_inputs)
+
+    # A workflow may request a bounded parallelism override for an intentionally
+    # wide fan-out DAG (for example, one OCR stage per uploaded document).
+    workflow_execution = workflow.get("execution", {})
+    if not isinstance(workflow_execution, dict):
+        raise ValueError("workflow.execution must be an object when supplied.")
+    max_parallel_stages = workflow_execution.get(
+        "max_parallel_stages", resilience_config.get("max_parallel_stages", 4)
+    )
+    if (
+        isinstance(max_parallel_stages, bool)
+        or not isinstance(max_parallel_stages, int)
+        or max_parallel_stages < 1
+    ):
+        raise ValueError("workflow.execution.max_parallel_stages must be a positive integer.")
+
+    # The legacy round-robin selector persists its last selected node. Without
+    # serialization, simultaneous ready stages can all read the same previous
+    # node and select the same next worker. A single workflow-level lock makes
+    # fan-out placement deterministic while leaving remote executions parallel.
+    synchronized_select_worker_fn = _synchronized_worker_selector(select_worker_fn)
 
     tasks_by_id = {task["id"]: task for task in workflow["tasks"]}
     task_states = {}
@@ -1050,7 +1153,7 @@ def run_resilient_workflow(
                             store,
                             resilience_config,
                             discover_workers_fn,
-                            select_worker_fn,
+                            synchronized_select_worker_fn,
                             execute_remote_task_fn,
                             sha256_file,
                             get_registry_nodes_fn=get_registry_nodes_fn,

@@ -46,7 +46,7 @@ class FakeStore:
     def fence_attempt(self, attempt_id, error_code):
         self.mark_attempt(attempt_id, "superseded", error_code)
 
-    def complete_attempt(self, attempt_id, logical_task_id, output, execution_ms, roundtrip_ms):
+    def complete_attempt(self, attempt_id, logical_task_id, output, execution_ms, roundtrip_ms, worker_metrics=None):
         attempt = self.attempts[attempt_id]
         if attempt["status"] != "dispatched":
             return {"accepted": False, "consistency": "late_result"}

@@ -26,6 +26,11 @@ from meshbrain_capabilities import (
     validate_capability_document,
 )
 from meshbrain_executor_registry import ExecutorRegistry, ExecutorSpec
+from meshbrain_llm import (
+    LLMTaskValidationError,
+    MAX_LLM_INPUT_CHARACTERS,
+    build_llm_prompt,
+)
 from meshbrain_vision import (
     MODEL_ID as VISION_MODEL_ID,
     MODEL_NAME as VISION_MODEL_NAME,
@@ -73,6 +78,7 @@ ALLOWED_EXTENSIONS = {
 MAX_CONCURRENT_TASKS = 1
 MAX_INPUT_CHARACTERS = 100000
 MAX_SUMMARY_OUTPUT_TOKENS = 256
+MAX_LLM_OUTPUT_TOKENS = 512
 
 HEARTBEAT_INTERVAL = 5
 METRICS_REFRESH_INTERVAL = 5
@@ -1087,6 +1093,135 @@ def execute_summarization(task):
     })
 
 
+
+def execute_llm(task):
+    """Execute a typed generic LLM operation on the local Ollama model."""
+    if not request.is_json:
+        return error_response(
+            task,
+            "INVALID_CONTENT_TYPE",
+            "Generic LLM tasks require application/json.",
+            415,
+        )
+
+    task_input = task.get("input", {})
+    parameters = task.get("parameters", {})
+    try:
+        prompt, operation = build_llm_prompt(task_input, parameters)
+    except LLMTaskValidationError as error:
+        return error_response(task, error.code, str(error), 400)
+
+    max_tokens = parameters.get("max_tokens", 384)
+    if (
+        not isinstance(max_tokens, int)
+        or isinstance(max_tokens, bool)
+        or not 16 <= max_tokens <= MAX_LLM_OUTPUT_TOKENS
+    ):
+        return error_response(
+            task,
+            "INVALID_LLM_PARAMETERS",
+            f"max_tokens must be an integer between 16 and {MAX_LLM_OUTPUT_TOKENS}.",
+            400,
+        )
+
+    temperature = parameters.get("temperature", 0.2)
+    if (
+        not isinstance(temperature, (int, float))
+        or isinstance(temperature, bool)
+        or not math.isfinite(float(temperature))
+        or not 0.0 <= float(temperature) <= 1.5
+    ):
+        return error_response(
+            task,
+            "INVALID_LLM_PARAMETERS",
+            "temperature must be a finite number between 0 and 1.5.",
+            400,
+        )
+
+    start = time.perf_counter()
+    try:
+        response = requests.post(
+            f"{OLLAMA_BASE_URL}/api/generate",
+            json={
+                "model": MODEL_NAME,
+                "prompt": prompt,
+                "stream": False,
+                "options": {
+                    "temperature": float(temperature),
+                    "num_predict": max_tokens,
+                },
+            },
+            timeout=(10, 300),
+        )
+        response.raise_for_status()
+        model_result = response.json()
+    except requests.Timeout:
+        return error_response(task, "MODEL_TIMEOUT", "The local LLM timed out.", 504)
+    except requests.RequestException:
+        return error_response(task, "MODEL_UNAVAILABLE", "The local Ollama service could not complete the request.", 502)
+    except ValueError:
+        return error_response(task, "INVALID_MODEL_RESPONSE", "Ollama returned invalid JSON.", 502)
+
+    if not isinstance(model_result, dict):
+        return error_response(task, "INVALID_MODEL_RESPONSE", "Ollama returned an invalid response object.", 502)
+    generated_text = model_result.get("response")
+    if not isinstance(generated_text, str):
+        return error_response(task, "INVALID_MODEL_RESPONSE", "Ollama response.text must be a string.", 502)
+    if not generated_text.strip():
+        return error_response(task, "EMPTY_MODEL_RESPONSE", "The local model returned an empty response.", 502)
+
+    done_reason = model_result.get("done_reason")
+    if done_reason is not None and (not isinstance(done_reason, str) or not done_reason.strip()):
+        return error_response(task, "INVALID_MODEL_RESPONSE", "Ollama done_reason must be a non-empty string when provided.", 502)
+
+    for field in ("prompt_eval_count", "eval_count"):
+        value = model_result.get(field)
+        if value is not None and (type(value) is not int or value < 0):
+            return error_response(task, "INVALID_MODEL_RESPONSE", f"Ollama {field} must be a non-negative integer.", 502)
+
+    for field in ("prompt_eval_duration", "eval_duration"):
+        value = model_result.get(field)
+        if value is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            or value < 0
+        ):
+            return error_response(task, "INVALID_MODEL_RESPONSE", f"Ollama {field} must be a non-negative finite number.", 502)
+
+    done_reason = done_reason.strip().lower() if isinstance(done_reason, str) else None
+    elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+
+    def nanoseconds_to_ms(key):
+        value = model_result.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return round(value / 1_000_000, 2)
+        return None
+
+    return jsonify({
+        "protocol_version": "1.0",
+        "workflow_id": task["workflow_id"],
+        "task_id": task["task_id"],
+        "node_id": NODE_ID,
+        "task_type": "llm",
+        "status": "completed",
+        "output": {
+            "text": generated_text.strip(),
+            "operation": operation,
+        },
+        "metrics": {
+            "execution_time_ms": elapsed_ms,
+            "llm_runtime": "Ollama",
+            "llm_model": MODEL_NAME,
+            "prompt_tokens": model_result.get("prompt_eval_count"),
+            "generated_tokens": model_result.get("eval_count"),
+            "prompt_evaluation_time_ms": nanoseconds_to_ms("prompt_eval_duration"),
+            "generation_time_ms": nanoseconds_to_ms("eval_duration"),
+            "finish_reason": done_reason,
+            "output_truncated": done_reason in {"length", "max_tokens", "token_limit"},
+        },
+    })
+
 def execute_vision(task):
     if request.mimetype != "multipart/form-data":
         return error_response(
@@ -1238,6 +1373,22 @@ EXECUTOR_REGISTRY.register(ExecutorSpec(
 ))
 
 EXECUTOR_REGISTRY.register(ExecutorSpec(
+    task_type="llm",
+    executor_id="ollama_generic_text_generator",
+    version="1.0.0",
+    transport="application/json",
+    input_contract={"type": "text", "max_characters": MAX_LLM_INPUT_CHARACTERS},
+    output_contract={"type": "text"},
+    runtime={"name": "Ollama", "model_id": SUMMARY_MODEL_ID, "operations": ["chat", "code", "document_qa"]},
+    handler=execute_llm,
+    resource_requirements={
+        "memory_min_mb": None,
+        "logical_cores_min": None,
+        "gpu_required": None,
+    },
+))
+
+EXECUTOR_REGISTRY.register(ExecutorSpec(
     task_type="vision",
     executor_id="onnx_mobilenetv2_classifier",
     version="1.0.0",
@@ -1310,6 +1461,12 @@ def build_capabilities():
                 "sampled_at": ollama_state["sampled_at"],
                 "reason": ollama_state["reason"],
             },
+            "llm": {
+                "available": ollama_state["model_available"],
+                "status": "ready" if ollama_state["model_available"] else "unavailable",
+                "sampled_at": ollama_state["sampled_at"],
+                "reason": ollama_state["reason"],
+            },
             "vision": {
                 "available": vision_state["available"],
                 "status": "ready" if vision_state["available"] else "unavailable",
@@ -1354,6 +1511,15 @@ def build_capabilities():
                 "model": MODEL_NAME,
                 "input_type": "text",
                 "output_type": "summary"
+            },
+            "llm": {
+                "runtime": "Ollama",
+                "model": MODEL_NAME,
+                "input_type": "text",
+                "output_type": "text",
+                "operations": ["chat", "code", "document_qa"],
+                "max_input_characters": MAX_LLM_INPUT_CHARACTERS,
+                "max_output_tokens": MAX_LLM_OUTPUT_TOKENS,
             },
             "vision": {
                 "runtime": "ONNX Runtime",

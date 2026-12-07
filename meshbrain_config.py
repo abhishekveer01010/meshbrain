@@ -50,7 +50,13 @@ def load_config():
     if not isinstance(api_token, str) or not api_token:
         raise ValueError("A valid API token is required.")
 
-    if api_token == "YOUR_TOKEN" or "PASTE_YOUR" in api_token:
+    token_marker = api_token.strip().upper()
+    if token_marker in {
+        "YOUR_TOKEN",
+        "REPLACE_ME",
+        "CHANGE_ME",
+        "PASTE_SHARED_COORDINATOR_TOKEN_HERE",
+    } or token_marker.startswith(("PASTE_", "YOUR_")):
         raise ValueError("Replace the placeholder API token.")
 
     if not worker.get("node_id"):
