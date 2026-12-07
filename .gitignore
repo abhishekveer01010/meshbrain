@@ -22,3 +22,14 @@ meshbrain_config_before_ocr.json
 to_send_on_phone/meshbrain_config.json
 
 *.pre_*
+
+# Packaging / tooling
+MeshBrain_review_*.zip
+*.zip
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+*.db
+*.sqlite
